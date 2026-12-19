@@ -24,7 +24,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import thumbs
 from ..apply import PlanError, purge_eligibility
 from ..config import Config
+from ..cull import preview as cull_preview
+from ..db import plan_kind
 from ..jobs import JobRunner, read_log
+from ..triage import TRIAGE_KINDS, UiState
 from . import data
 
 HERE = Path(__file__).resolve().parent
@@ -35,8 +38,10 @@ HOST = "127.0.0.1"
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 TEST_HOST = "testserver"  # the host FastAPI's TestClient sends; allowed only for create_app(..., testing=True)
 ROLE_OPTIONS = [("", "all"), ("dup", "dup"), ("bundle_skip", "bundle_skip"), ("skipped", "skipped (adjusted)"),
-                ("protected_dup", "protected_dup"), ("reference_dup", "reference_dup")]
-START_KINDS = ("scan", "hash", "media", "plan")
+                ("protected_dup", "protected_dup"), ("reference_dup", "reference_dup"), ("master_dup", "master_dup"),
+                ("cull", "cull (to delete)")]
+START_KINDS = ("scan", "hash", "media", "plan", "triage")
+MAX_SELECT = 200_000  # ids per selection request
 MAX_BODY = 1 << 20
 ADJUST_WAIT = 15.0
 
@@ -59,10 +64,13 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
     elif runner.on_finish is None:
         runner.on_finish = job_finished
 
+    ui = UiState(cfg.db_path)  # triage selection / 'not junk' marks only (UI state, not catalogue data)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         yield
         runner.stop()
+        ui.close()
 
     app = FastAPI(title="CottageOrganizer", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS + ([TEST_HOST] if testing else []))
@@ -76,6 +84,7 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
 
     app.state.runner = runner
     app.state.csrf = csrf
+    app.state.ui = ui
 
     def db():
         return data.open_ro(cfg.db_path)
@@ -164,7 +173,7 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
         try:
             kinds = sorted({k for k in cfg._ext_kind.values()} | {"sim_result", "other"})
             return render(request, "jobs.html", nav="jobs", jobs=data.jobs_list(con, 50),
-                          locations=list(cfg.locations.values()), kinds=kinds)
+                          locations=list(cfg.locations.values()), kinds=kinds, triage_kinds=TRIAGE_KINDS)
         finally:
             con.close()
 
@@ -197,12 +206,20 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
         f = await form(request)
         kind = one(f, "kind")
         if kind not in START_KINDS:
-            raise HTTPException(400, "kind must be scan, hash, media or plan")
+            raise HTTPException(400, "kind must be scan, hash, media, plan or triage")
         args: dict = {}
         if kind in ("scan", "hash", "media"):
             args["locations"] = many(f, "locations")
-        if kind in ("hash", "plan"):
+        if kind in ("hash", "plan", "triage"):
             args["kinds"] = many(f, "kinds")
+        if kind == "triage":
+            args["locations"] = many(f, "locations")
+            lim = one(f, "limit")
+            if lim:
+                try:
+                    args["limit"] = max(0, int(lim))
+                except ValueError:
+                    raise HTTPException(400, "limit must be a number") from None
         if kind == "plan":
             args["name"] = one(f, "name")[:100]
         return to_job(submit(kind, args))
@@ -228,6 +245,7 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
         con = db()
         try:
             plan = plan_row(con, plan_id)
+            pkind = plan_kind(con, plan_id)
             pd = data.get_plan_data(cfg, con, plan_id)
             if sort not in ("reclaim", "size", "path"):
                 sort = "reclaim"
@@ -237,8 +255,10 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             ids = [i["file_id"] for g in chunk for i in g["members"]]
             media, moved = data.item_extras(con, plan_id, ids)
             cnt = pd.cnt
-            totals = {"groups": pd.n_groups, "dup_files": cnt.get("dup", [0, 0])[0],
-                      "dup_bytes": cnt.get("dup", [0, 0])[1], "ref_dup": cnt.get("reference_dup", [0, 0])[0],
+            mv = "cull" if pkind == "cull" else "dup"
+            totals = {"groups": pd.n_groups, "dup_files": cnt.get(mv, [0, 0])[0],
+                      "dup_bytes": cnt.get(mv, [0, 0])[1], "master_dup": cnt.get("master_dup", [0, 0])[0],
+                      "ref_dup": cnt.get("reference_dup", [0, 0])[0],
                       "prot_dup": cnt.get("protected_dup", [0, 0])[0],
                       "bundle_n": cnt.get("bundle_skip", [0, 0])[0], "bundle_bytes": cnt.get("bundle_skip", [0, 0])[1],
                       "skipped_n": cnt.get("skipped", [0, 0])[0], "skipped_bytes": cnt.get("skipped", [0, 0])[1]}
@@ -248,7 +268,7 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
                        for k, v in sorted(pd.by_kind.items(), key=lambda kv: -kv[1][1])]
             qs = {"loc": loc, "kind": kind, "q": q, "min_mb": min_mb or "", "role": role, "sort": sort}
             acts = data.plan_action_counts(con, plan_id)
-            editable = plan["status"] == "draft" and not acts
+            editable = plan["status"] == "draft" and not acts and pkind == "dedup"
             runnable = plan["status"] in ("draft", "partial") and not acts.get("restored")
             base_qs = "&".join(f"{k}={_q(v)}" for k, v in qs.items() if v != "")
             here = f"/plans/{plan_id}" + (f"?{base_qs}&page={pg['page']}" if base_qs else f"?page={pg['page']}")
@@ -256,7 +276,7 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
                           by_kind=by_kind, groups=chunk, media=media, moved=moved, pg=pg, f=qs,
                           locations=pd.locations, kinds=pd.kinds, role_options=ROLE_OPTIONS,
                           base_qs=base_qs, editable=editable, runnable=runnable, acts=acts, here=here,
-                          overrides=data.plan_overrides(con, plan_id))
+                          overrides=data.plan_overrides(con, plan_id), pkind=pkind)
         finally:
             con.close()
 
@@ -267,7 +287,8 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             plan = plan_row(con, plan_id)
             pd = data.get_plan_data(cfg, con, plan_id)
             top, _sim, overlap = pd.folders(cfg, con)
-            editable = plan["status"] == "draft" and not data.plan_action_counts(con, plan_id)
+            editable = (plan["status"] == "draft" and not data.plan_action_counts(con, plan_id)
+                        and plan_kind(con, plan_id) == "dedup")
             return render(request, "folders.html", nav="plans", plan=plan, top=top, overlap=overlap,
                           editable=editable, here=f"/plans/{plan_id}/folders")
         finally:
@@ -419,6 +440,112 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             raise HTTPException(409, f"Empty quarantine is available on {data.fmt_dt(el['ready_at'])}")
         return to_job(submit("purge", {"plan_id": plan_id, "location": location, "confirm": confirm}))
 
+    # ------------------------------------------------------------ junk triage
+    def tri_filters(src) -> dict:
+        get = (lambda k: one(src, k)) if isinstance(src, dict) else (lambda k: (src.get(k) or "").strip())
+        tab = get("tab") or "whatsapp"
+        if tab not in dict(data.TRIAGE_TABS):
+            tab = "whatsapp"
+        flt = {"tab": tab, "loc": get("loc"), "q": get("q")[:200], "faces": get("faces"), "year": get("year"),
+               "min": get("min")}
+        if flt["loc"] and flt["loc"] not in cfg.locations:
+            flt["loc"] = ""
+        if flt["faces"] not in ("", "yes", "no"):
+            flt["faces"] = ""
+        if not (flt["year"].isdigit() and len(flt["year"]) == 4):
+            flt["year"] = ""
+        try:
+            flt["min"] = str(max(0, min(100, int(flt["min"])))) if flt["min"] else ""
+        except ValueError:
+            flt["min"] = ""
+        return flt
+
+    @app.get("/triage")
+    def triage_page(request: Request, page: int = 1):
+        con = db()
+        try:
+            if not data.triage_ready(con):
+                raise HTTPException(503, "catalogue has no triage tables yet; restart the app")
+            flt = tri_filters(request.query_params)
+            rows, n, b = data.triage_list(cfg, con, flt, page)
+            pg = _pages(max(1, page), n, data.TRIAGE_PAGE)
+            if pg["page"] != max(1, page) and n:
+                rows, n, b = data.triage_list(cfg, con, flt, pg["page"])
+            base_qs = "&".join(f"{k}={_q(v)}" for k, v in flt.items() if v)
+            return render(request, "triage.html", nav="triage", rows=rows, n=n, b=b, pg=pg, f=flt,
+                          tabs=data.TRIAGE_TABS, counts=data.triage_tab_counts(cfg, con),
+                          sel=data.selection_totals(con), locations=list(cfg.locations), base_qs=base_qs,
+                          years=data.triage_years(con))
+        finally:
+            con.close()
+
+    def ids_of(f: dict) -> list[int]:
+        try:
+            ids = [int(x) for x in many(f, "ids")]
+        except ValueError:
+            raise HTTPException(400, "ids must be numbers") from None
+        if len(ids) > MAX_SELECT:
+            raise HTTPException(413, "too many ids")
+        return ids
+
+    def sel_json() -> JSONResponse:
+        con = db()
+        try:
+            return JSONResponse(data.selection_totals(con), headers={"Cache-Control": "no-store"})
+        finally:
+            con.close()
+
+    @app.post("/triage/select")
+    async def triage_select(request: Request):
+        f = await form(request)
+        op = one(f, "op")
+        if op in ("add", "remove", "toggle"):
+            ids = ids_of(f)
+            fn = {"add": ui.select, "remove": ui.unselect, "toggle": ui.toggle}[op]
+            await asyncio.to_thread(fn, ids)
+        elif op in ("add_filter", "remove_filter"):
+            con = db()
+            try:
+                ids = data.triage_ids(cfg, con, tri_filters(f))
+            finally:
+                con.close()
+            await asyncio.to_thread(ui.select if op == "add_filter" else ui.unselect, ids)
+        elif op == "clear":
+            await asyncio.to_thread(ui.clear)
+        else:
+            raise HTTPException(400, "unknown selection op")
+        return sel_json()
+
+    @app.post("/triage/keep")
+    async def triage_keep(request: Request):
+        f = await form(request)
+        ids = ids_of(f)
+        await asyncio.to_thread(ui.unkeep if one(f, "undo") else ui.keep, ids)
+        data.clear_triage_cache()
+        return sel_json()
+
+    @app.get("/triage/confirm")
+    def triage_confirm(request: Request):
+        con = db()
+        try:
+            ids = data.selection_ids(con)
+            pv = cull_preview(cfg, con, ids) if ids else None
+            return render(request, "triage_confirm.html", nav="triage", pv=pv, n_sel=len(ids))
+        finally:
+            con.close()
+
+    @app.post("/triage/plan")
+    async def triage_plan(request: Request):
+        f = await form(request)
+        con = db()
+        try:
+            ids = data.selection_ids(con)
+        finally:
+            con.close()
+        if not ids:
+            raise HTTPException(400, "nothing selected")
+        return to_job(submit("cull_plan", {"file_ids": ids, "name": one(f, "name")[:100]}))
+
     # ------------------------------------------------------------ thumbnails
     def _send(kind_res):
         what, val = kind_res
@@ -479,6 +606,8 @@ def warm(cfg: Config, plan_ids: list[str] | None = None) -> None:
         con = data.open_ro(cfg.db_path)
         try:
             data.location_stats(cfg, con)
+            if data.triage_ready(con):
+                data.triage_tab_counts(cfg, con)
             ids = list(plan_ids or []) + [p["id"] for p in data.plans_list(con)[:2]]
             for pid in dict.fromkeys(ids):
                 if con.execute("SELECT 1 FROM plans WHERE id=?", (pid,)).fetchone():

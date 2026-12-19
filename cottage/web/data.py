@@ -77,16 +77,25 @@ def location_stats(cfg: Config, con: sqlite3.Connection) -> list[dict]:
 
 def plans_list(con: sqlite3.Connection) -> list[dict]:
     out = []
+    kinds = plan_kinds(con)
     for r in con.execute("SELECT id, created, scope_json, status FROM plans ORDER BY created DESC"):
         try:
             sc = json.loads(r["scope_json"] or "{}")
         except ValueError:
             sc = {}
-        out.append({"id": r["id"], "name": sc.get("name") or "", "status": r["status"],
+        counts = sc.get("counts") or {}
+        kind = kinds.get(r["id"], "dedup")
+        out.append({"id": r["id"], "name": sc.get("name") or "", "status": r["status"], "kind": kind,
                     "created": fmt_dt(r["created"]), "groups": sc.get("groups", 0),
-                    "dup_files": (sc.get("counts") or {}).get("dup", 0),
+                    "dup_files": counts.get("cull" if kind == "cull" else "dup", 0),
                     "reclaim": sc.get("reclaimable_bytes", 0)})
     return out
+
+
+def plan_kinds(con: sqlite3.Connection) -> dict[str, str]:
+    if not _has_table(con, "plan_kind"):
+        return {}
+    return {r[0]: r[1] for r in con.execute("SELECT plan_id, kind FROM plan_kind")}
 
 
 def quarantine_summary(con: sqlite3.Connection, plan_id: str | None = None) -> list[dict]:
@@ -132,7 +141,7 @@ class PlanData:
             c = self.cnt.setdefault(r["role"], [0, 0])
             c[0] += 1
             c[1] += r["size"]
-            if r["role"] == "dup":
+            if r["role"] in ("dup", "cull"):
                 g["rec"] += r["size"]
                 for d, k in ((self.by_loc, r["location"]), (self.by_kind, r["kind"])):
                     a = d.setdefault(k, [0, 0])
@@ -199,6 +208,7 @@ def clear_caches() -> None:
         _plans.clear()
     with _loc_lock:
         _loc_cache.update(t=0.0, v=None, gen=_loc_cache["gen"] + 1)
+    clear_triage_cache()
 
 
 # ---------------------------------------------------------------- per-page lookups (never cached)
@@ -359,3 +369,137 @@ def quarantine_locations(cfg: Config, con: sqlite3.Connection, plan_id: str) -> 
                     "age_days": int((now - r["t0"]) // 86400), "ready": now >= ready_at,
                     "ready_on": fmt_dt(ready_at)})
     return out
+
+
+# ---------------------------------------------------------------- Phase M: junk triage (read-only)
+TRIAGE_PAGE = 60
+TRIAGE_TABS = [("whatsapp", "WhatsApp"), ("facebook", "Facebook"), ("x", "X/Twitter"), ("social", "Other social"),
+               ("screenshots", "Screenshots"), ("videos", "Downloaded videos"), ("nopeople", "No people"),
+               ("all", "All"), ("kept", "Not junk (reviewed)")]
+_TAB_SQL = {
+    "whatsapp": "t.source='whatsapp'",
+    "facebook": "t.source='facebook'",
+    "x": "t.source='x'",
+    "social": "t.source IN ('instagram','telegram','tiktok','snapchat')",
+    "screenshots": "(t.source='screenshot' OR t.tags LIKE '%,screen,%')",
+    "videos": "(f.kind='video' AND t.tags LIKE '%,downloaded,%')",
+    "nopeople": "t.faces=0",
+    "all": "1=1",
+    "kept": "1=1",
+}
+# files already in a live cull plan are handled: they drop out of the lists
+_CULLED = ("t.file_id NOT IN (SELECT pi.file_id FROM plan_items pi JOIN plan_kind k ON k.plan_id=pi.plan_id "
+           "JOIN plans p ON p.id=pi.plan_id WHERE k.kind='cull' AND p.status IN ('draft','partial','applied'))")
+
+
+def triage_ready(con: sqlite3.Connection) -> bool:
+    return all(_has_table(con, t) for t in ("triage", "triage_selection", "triage_keep", "plan_kind"))
+
+
+def triage_where(cfg: Config, flt: dict) -> tuple[str, list]:
+    """WHERE clause (over triage t, files f, media m) for a tab + filters. Values are bound, never formatted."""
+    tab = flt.get("tab") or "whatsapp"
+    locs = list(cfg.locations)
+    w = [_TAB_SQL.get(tab, "1=1"), "f.missing=0", f"f.location IN ({','.join('?' * len(locs))})", _CULLED]
+    args: list = list(locs)
+    w.append(("" if tab == "kept" else "NOT ") + "EXISTS (SELECT 1 FROM triage_keep k WHERE k.file_id=t.file_id)")
+    if flt.get("loc") and flt["loc"] in cfg.locations:
+        w.append("f.location=?")
+        args.append(flt["loc"])
+    if flt.get("q"):
+        w.append("instr(lower(f.relpath), ?)>0")
+        args.append(flt["q"].lower())
+    if flt.get("min"):
+        w.append("t.score>=?")
+        args.append(int(flt["min"]))
+    if flt.get("faces") == "yes":
+        w.append("t.faces>0")
+    elif flt.get("faces") == "no":
+        w.append("t.faces=0")
+    if flt.get("year"):
+        w.append("substr(m.capture_dt,1,4)=?")
+        args.append(str(flt["year"]))
+    return " AND ".join(w), args
+
+
+# CROSS JOIN pins triage as the outer table (SQLite otherwise drives the query from files by location, 1.7 M rows)
+_TRI_FROM = "FROM triage t CROSS JOIN files f ON f.id=t.file_id LEFT JOIN media m ON m.file_id=t.file_id"
+
+
+def triage_list(cfg: Config, con: sqlite3.Connection, flt: dict, page: int) -> tuple[list[dict], int, int]:
+    """(rows of one page, matching files, matching bytes)."""
+    where, args = triage_where(cfg, flt)
+    n, b = con.execute(f"SELECT COUNT(*), COALESCE(SUM(f.size),0) {_TRI_FROM} WHERE {where}", args).fetchone()
+    rows = []
+    q = (f"SELECT t.file_id, t.source, t.score, t.faces, t.face_area, t.reasons, f.location, f.relpath, f.name, "
+         f"f.kind, f.size, f.full_hash, f.hashed_mtime_ns, f.mtime_ns, m.capture_dt, m.date_source, m.duration_s, "
+         f"m.width, m.height, (s.file_id IS NOT NULL) AS sel {_TRI_FROM} "
+         f"LEFT JOIN triage_selection s ON s.file_id=t.file_id WHERE {where} "
+         f"ORDER BY t.score DESC, t.file_id LIMIT ? OFFSET ?")
+    for r in con.execute(q, args + [TRIAGE_PAGE, (max(1, page) - 1) * TRIAGE_PAGE]):
+        loc = cfg.locations.get(r["location"])
+        try:
+            reasons = json.loads(r["reasons"] or "[]")
+        except ValueError:
+            reasons = []
+        h = r["full_hash"] if r["full_hash"] and r["hashed_mtime_ns"] == r["mtime_ns"] else None
+        rows.append({"id": r["file_id"], "source": r["source"], "score": r["score"], "faces": r["faces"],
+                     "reasons": reasons, "location": r["location"], "name": r["name"], "kind": r["kind"],
+                     "path": loc.full_path(r["relpath"]) if loc else r["relpath"], "size": r["size"],
+                     "thumb": f"/thumb/{h}" if h else f"/thumb/file/{r['file_id']}",
+                     "date": (r["capture_dt"] or "")[:10], "date_source": r["date_source"] or "",
+                     "duration": r["duration_s"], "dims": f"{r['width']}x{r['height']}" if r["width"] else "",
+                     "sel": bool(r["sel"]), "master": cfg.in_media_master(r["location"], r["relpath"])})
+    return rows, n, b
+
+
+def triage_ids(cfg: Config, con: sqlite3.Connection, flt: dict) -> list[int]:
+    where, args = triage_where(cfg, flt)
+    return [r[0] for r in con.execute(f"SELECT t.file_id {_TRI_FROM} WHERE {where}", args)]
+
+
+_tab_cache: dict = {"v": None, "t": 0.0}
+_tab_lock = threading.Lock()
+TAB_TTL = 3600
+
+
+def triage_tab_counts(cfg: Config, con: sqlite3.Connection) -> dict[str, int]:
+    """Files per tab, in one pass (cached; cleared when a job finishes or 'not junk' changes)."""
+    with _tab_lock:
+        if _tab_cache["v"] is not None and time.time() - _tab_cache["t"] < TAB_TTL:
+            return _tab_cache["v"]
+    locs = list(cfg.locations)
+    tabs = [k for k, _ in TRIAGE_TABS if k not in ("all", "kept")]
+    sums = ", ".join(f"COALESCE(SUM(CASE WHEN nk AND {_TAB_SQL[k]} THEN 1 ELSE 0 END),0)" for k in tabs)
+    q = (f"SELECT {sums}, COALESCE(SUM(nk),0), COALESCE(SUM(1-nk),0) FROM (SELECT t.source, t.tags, t.faces, "
+         f"t.file_id, f.kind, NOT EXISTS (SELECT 1 FROM triage_keep k WHERE k.file_id=t.file_id) AS nk "
+         f"FROM triage t CROSS JOIN files f ON f.id=t.file_id WHERE f.missing=0 "
+         f"AND f.location IN ({','.join('?' * len(locs))}) AND {_CULLED}) t "
+         f"CROSS JOIN files f ON f.id=t.file_id")
+    vals = con.execute(q, locs).fetchone()
+    out = dict(zip(tabs + ["all", "kept"], (int(v or 0) for v in vals)))
+    with _tab_lock:
+        _tab_cache.update(v=out, t=time.time())
+    return out
+
+
+def clear_triage_cache() -> None:
+    with _tab_lock:
+        _tab_cache.update(v=None, t=0.0)
+
+
+def triage_years(con: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in con.execute(
+        "SELECT DISTINCT substr(m.capture_dt,1,4) y FROM triage t JOIN media m ON m.file_id=t.file_id "
+        "WHERE m.capture_dt IS NOT NULL ORDER BY y DESC") if r[0]]
+
+
+def selection_totals(con: sqlite3.Connection) -> dict:
+    n, b = con.execute("SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM triage_selection s "
+                       "CROSS JOIN files f ON f.id=s.file_id WHERE f.missing=0").fetchone()
+    return {"n": n, "bytes": b, "gb": round(b / 1e9, 2)}
+
+
+def selection_ids(con: sqlite3.Connection) -> list[int]:
+    return [r[0] for r in con.execute("SELECT s.file_id FROM triage_selection s CROSS JOIN files f ON f.id=s.file_id "
+                                      "WHERE f.missing=0 ORDER BY s.file_id")]

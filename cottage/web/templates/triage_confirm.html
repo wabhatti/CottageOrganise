@@ -1,0 +1,25 @@
+{% extends "base.html" %}{% from "_macros.html" import csrf_field %}
+{% block title %}Create delete plan - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Create a delete plan</h1>
+{% if not pv %}<p class="muted">Nothing is selected. Select pictures on the <a href="/triage">Triage</a> page first.</p>
+{% else %}
+<div class="cards">
+<div class="card"><b>{{ "{:,}".format(pv.files) }}</b>files in the plan</div>
+<div class="card"><b>{{ "%.2f"|format(pv.bytes/1e9) }} GB</b>to reclaim</div>
+<div class="card"><b>{{ "{:,}".format(pv.selected) }}</b>selected by you</div>
+<div class="card"><b>{{ "{:,}".format(pv.added) }}</b>identical copies added</div>
+{% if pv.master_files %}<div class="card"><b>{{ "{:,}".format(pv.master_files) }}</b>in the PicsnVids master ({{ "%.2f"|format(pv.master_bytes/1e9) }} GB)</div>{% endif %}
+</div>
+{% if pv.refused %}<p class="muted">{{ "{:,}".format(pv.refused) }} selected files are left out: they are no longer in the catalogue or are on a reference/protected/disabled location.</p>{% endif %}
+<p>Selecting one copy selects every copy with the same content (same full hash), so the pictures do not come back from another folder.</p>
+<table><tr><th>Location</th><th>Root</th><th class="n">Files</th><th class="n">GB</th></tr>
+{% for r in pv.by_location %}<tr><td>{{ r.location }}</td><td><code>{{ r.root }}</code></td><td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ "%.2f"|format(r.bytes/1e9) }}</td></tr>{% endfor %}</table>
+<form method="post" action="/triage/plan" class="box" style="max-width:520px">{{ csrf_field() }}
+<label>Plan name<input name="name" maxlength="100" value="junk"></label>
+<p class="muted">This only creates a draft plan. On the plan page: <b>Dry run</b> &rarr; <b>Apply</b> (moves the files to _CO_Quarantine) &rarr; <b>Empty quarantine</b> after {{ "the waiting period" }}. You can restore at any time before emptying.</p>
+<button type="submit" class="danger">Create delete plan</button> <a href="/triage">back</a>
+{% if busy %}<span class="muted">it will run after the current job</span>{% endif %}
+</form>
+{% endif %}
+{% endblock %}

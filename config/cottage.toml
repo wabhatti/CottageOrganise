@@ -22,6 +22,14 @@ exclude = [
 ]
 exclude_files = ["desktop.ini", "thumbs.db", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "*.tmp", "~$*"]
 
+# ---------- Photos & videos (Phase M) ----------
+# For these kinds the single master is 001-F\Organised_Multimedia\PicsnVids: copies anywhere else on both PCs
+# (WR-WK-002 included) are targets; the master is never moved as a duplicate (only a cull plan can remove a
+# master file). Other kinds keep the location roles below (WR-WK-002 = reference).
+[media]
+kinds = ["image", "video"]
+master = { location = "001-F", path = "Organised_Multimedia\\PicsnVids" }
+
 # ---------- WR-WK-002 (this PC): reference ----------
 [[location]]
 name = "002-C"
@@ -55,12 +63,12 @@ name = "002-R"
 root = "R:\\"
 role = "reference"
 
-# ---------- QNAP NAS: reference, master for photos & videos ----------
+# ---------- QNAP NAS: not used for now (Qsync off; synchronised later, outside Phase M) ----------
 [[location]]
 name = "NAS-Multimedia"
 root = "\\\\qnwb198\\Multimedia"
 role = "reference"
-media_reference = true
+enabled = false
 
 # ---------- WR-WK-001: targets ----------
 [[location]]
@@ -82,8 +90,7 @@ role = "target"
 name = "001-F"
 root = "\\\\wr-wk-001\\f$"
 role = "target"
-# Qsync mirror of the NAS PicsnVids: report duplicates only, never move (until Qsync is retired).
-protected_paths = ["Organised_Multimedia\\PicsnVids"]
+# Organised_Multimedia\PicsnVids is the photo/video master: see [media] above (replaces protected_paths).
 
 [[location]]
 name = "001-G"

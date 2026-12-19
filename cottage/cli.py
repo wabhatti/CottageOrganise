@@ -68,6 +68,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--location", help="only files from this location, e.g. 001-E")
     p.add_argument("--confirm", required=True, help="must repeat the plan id")
 
+    p = sub.add_parser("triage", help="score photos/videos as likely junk (face detection; files only read)")
+    p.add_argument("--location", help="comma-separated location names (default: all enabled)")
+    p.add_argument("--kinds", help="image,video (default: both)")
+    p.add_argument("--limit", type=int, help="face-check at most N files this run")
+    p.add_argument("--no-faces", action="store_true", help="score from names/metadata only")
+
+    p = sub.add_parser("cull", help="build a draft cull plan (delete via quarantine) from file ids or the "
+                                    "Triage page selection")
+    p.add_argument("--ids", help="comma-separated file ids (default: the Triage page selection)")
+    p.add_argument("--name", help="optional label stored with the plan")
+
     sub.add_parser("status", help="catalogue summary")
 
     p = sub.add_parser("serve", help="local web app on 127.0.0.1 (runs engine jobs)")
@@ -131,6 +142,15 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "purge":
             from .apply import purge_quarantine
             purge_quarantine(cfg, con, a.plan_id, location=a.location, confirm=a.confirm)
+        elif a.cmd == "triage":
+            from .triage import run_triage
+            run_triage(cfg, con, _csv(a.location), _csv(a.kinds), limit=a.limit,
+                       faces=False if a.no_faces else None)
+        elif a.cmd == "cull":
+            from .cull import make_cull_plan
+            ids = [int(x) for x in _csv(a.ids)] if a.ids else \
+                [r[0] for r in con.execute("SELECT file_id FROM triage_selection")]
+            make_cull_plan(cfg, con, ids, a.name)
         elif a.cmd == "status":
             from .scan import status
             status(cfg, con)

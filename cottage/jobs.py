@@ -20,7 +20,8 @@ from .apply import PlanError
 from .config import Config
 from .db import connect
 
-KINDS = ("scan", "hash", "media", "plan", "report", "dry_run", "apply", "undo", "restore", "purge", "adjust")
+KINDS = ("scan", "hash", "media", "plan", "report", "dry_run", "apply", "undo", "restore", "purge", "adjust",
+         "triage", "cull_plan")
 ACTIVE = ("queued", "running")
 LOG_CHUNK = 65536
 
@@ -157,9 +158,22 @@ def _h_adjust(cfg, con, a, cancel):
     return f"adjustment #{oid} saved ({op})"
 
 
+def _h_triage(cfg, con, a, cancel):
+    from .triage import run_triage
+    r = run_triage(cfg, con, _locs(cfg, a), a.get("kinds") or None, limit=a.get("limit"), cancel=cancel)
+    return (f"{r['scored']:,} files scored, {r['faces_done']:,} checked for faces, {r['offline']:,} offline"
+            + (" (cancelled)" if r["cancelled"] else ""))
+
+
+def _h_cull_plan(cfg, con, a, cancel):
+    from .cull import make_cull_plan
+    pid = make_cull_plan(cfg, con, a.get("file_ids") or [], a.get("name") or None)
+    return f"plan {pid} created (cull)"
+
+
 HANDLERS = {"scan": _h_scan, "hash": _h_hash, "media": _h_media, "plan": _h_plan, "report": _h_report,
             "dry_run": _h_dry_run, "apply": _h_apply, "undo": _h_undo, "restore": _h_restore,
-            "purge": _h_purge, "adjust": _h_adjust}
+            "purge": _h_purge, "adjust": _h_adjust, "triage": _h_triage, "cull_plan": _h_cull_plan}
 
 NEEDS_PLAN = {"report", "dry_run", "apply", "undo", "restore", "purge", "adjust"}
 # plan ids are made by plan.make_plan (YYYYMMDD-HHMMSS[-n]); they also name folders under data/plans
@@ -190,6 +204,23 @@ def validate_args(cfg: Config, kind: str, args: dict) -> dict:
             raise PlanError(f"unknown kind(s): {', '.join(bad)}")
     if "plan_id" in a and not (isinstance(a["plan_id"], str) and PLAN_ID_RE.match(a["plan_id"])):
         raise PlanError("bad plan id")
+    for k in ("file_ids",):
+        if k in a:
+            try:
+                a[k] = [int(x) for x in (a[k] or [])]
+            except (TypeError, ValueError):
+                raise PlanError(f"{k} must be integers") from None
+    if a.get("limit") not in (None, ""):
+        try:
+            a["limit"] = max(0, int(a["limit"]))
+        except (TypeError, ValueError):
+            raise PlanError("limit must be a number") from None
+    else:
+        a.pop("limit", None)
+    if kind == "triage" and a.get("kinds") and not set(a["kinds"]) <= {"image", "video"}:
+        raise PlanError("triage kinds must be image and/or video")
+    if kind == "cull_plan" and not a.get("file_ids"):
+        raise PlanError("cull_plan needs file_ids (nothing selected)")
     if "action_ids" in a:
         try:
             a["action_ids"] = [int(x) for x in (a["action_ids"] or [])]

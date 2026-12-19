@@ -14,7 +14,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .config import Config, long_path
+from .config import MEDIA_MASTER, Config, long_path
+from .db import plan_kind
 
 QDIR = "_CO_Quarantine"
 MAX_WORKERS = 16  # same overall cap as hashing.py
@@ -23,6 +24,9 @@ MAX_WORKERS = 16  # same overall cap as hashing.py
 # some SMB servers, or a server clock running behind) could leave size+mtime unchanged ("racy" stat).
 RACY_NS = 3600 * 10**9
 PURGING = "purge in progress"  # actions.message while a file is being deleted (crash recovery marker)
+# Roles a cull plan (the owner chose to delete these files) may move: never reference or protected files.
+# A media master file can leave the master only this way.
+CULL_ROLES = ("target", MEDIA_MASTER)
 
 
 def _in_quarantine_tree(path: str) -> bool:
@@ -91,9 +95,13 @@ class _Verifier:
             p.shutdown(wait=True, cancel_futures=True)
 
     # -- worker side
+    def prefetch_cull(self, src: str, size: int) -> tuple | None:
+        """Cull plans have no keeper: just (src_hash, src_sig) or None."""
+        return self._hash_src(src, size)
+
     def prefetch(self, src: str, size: int, keeper) -> tuple | None:
         """(src_hash, src_sig) or None when the cheap checks already fail (the main loop then reports why)."""
-        if keeper is None:
+        if keeper is None or keeper["location"] not in self.cfg.locations:
             return None
         kpath = self.cfg.locations[keeper["location"]].full_path(keeper["relpath"])
         kst = _stat(kpath)
@@ -101,6 +109,9 @@ class _Verifier:
             return None
         if kst.st_mtime_ns != keeper["mtime_ns"]:
             self.keeper_hash(kpath, kst)
+        return self._hash_src(src, size)
+
+    def _hash_src(self, src: str, size: int) -> tuple | None:
         t0 = time.time_ns()
         s1 = _stat(src)
         if s1 is None or s1.st_size != size:
@@ -137,12 +148,16 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
     if plan["status"] not in ("draft", "partial"):
         print(f"refusing: plan {plan_id} has status {plan['status']!r} (only 'draft' or 'partial' can be applied)")
         return
+    pkind = plan_kind(con, plan_id)
+    if pkind not in ("dedup", "cull"):
+        raise PlanError(f"plan {plan_id} is a {pkind!r} plan; apply_plan handles dedup and cull plans only")
+    cull = pkind == "cull"
     # A 'partial' plan resumes: items already moved (and not restored) are not attempted again.
     items = con.execute(
         "SELECT p.group_hash, f.* FROM plan_items p JOIN files f ON f.id=p.file_id "
-        "WHERE p.plan_id=? AND p.role='dup' AND NOT EXISTS (SELECT 1 FROM actions a "
+        "WHERE p.plan_id=? AND p.role=? AND NOT EXISTS (SELECT 1 FROM actions a "
         "WHERE a.plan_id=p.plan_id AND a.file_id=p.file_id AND a.status='moved') ORDER BY f.id",
-        (plan_id,)).fetchall()
+        (plan_id, "cull" if cull else "dup")).fetchall()
     keepers = {r["group_hash"]: r for r in con.execute(
         "SELECT p.group_hash, f.* FROM plan_items p JOIN files f ON f.id=p.file_id "
         "WHERE p.plan_id=? AND p.role='keep'", (plan_id,))}
@@ -187,10 +202,14 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
         nonlocal nxt
         while nxt < min(upto, len(todo)):
             it = todo[nxt]
-            if it["location"] in cfg.locations and cfg.role_of(it["location"], it["relpath"]) == "target":
+            role_ = cfg.role_of(it["location"], it["relpath"], it["kind"])
+            if role_ in (CULL_ROLES if cull else ("target",)):
                 src_ = cfg.locations[it["location"]].full_path(it["relpath"])
-                futs[nxt] = ver.submit(it["location"], ver.prefetch, src_, it["size"],
-                                       keepers.get(it["group_hash"]))
+                if cull:
+                    futs[nxt] = ver.submit(it["location"], ver.prefetch_cull, src_, it["size"])
+                else:
+                    futs[nxt] = ver.submit(it["location"], ver.prefetch, src_, it["size"],
+                                           keepers.get(it["group_hash"]))
             nxt += 1
 
     def src_hash(i: int, src: str, sst) -> str:
@@ -216,12 +235,31 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
             fill(i + ahead)
             attempted += 1
             loc, rel = it["location"], it["relpath"]
+            if loc not in cfg.locations:
+                skipped += 1
+                record(it, f"{loc}:{rel}", "", None, "skipped", "location is disabled or unknown in the config")
+                continue
             src = cfg.locations[loc].full_path(rel)
             dst = _quarantine_dst(src, plan_id, loc, rel)
             h = it["group_hash"]
             status, msg = "skipped", ""
+            if cull:
+                try:
+                    status, msg, h = _cull_one(cfg, it, src, dst, dry_run, lambda s_: src_hash(i, src, s_))
+                except Exception as e:  # noqa: BLE001
+                    status, msg, h = "failed", f"{type(e).__name__}: {e}", None
+                finally:
+                    futs.pop(i, None)
+                if status in ("moved", "would move"):
+                    moved += 1
+                elif status == "failed":
+                    failed += 1
+                else:
+                    skipped += 1
+                record(it, src, dst, h, status, msg)
+                continue
             try:
-                if cfg.role_of(loc, rel) != "target":
+                if cfg.role_of(loc, rel, it["kind"]) != "target":
                     msg = "location is not a target"
                 elif _in_quarantine_tree(src):
                     msg = "source is inside a quarantine folder"
@@ -240,6 +278,8 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
                     keeper = keepers.get(h)
                     if keeper is None:
                         msg = "no keeper in plan"
+                    elif keeper["location"] not in cfg.locations:
+                        msg = "keeper's location is disabled or unknown in the config"
                     else:
                         kpath = cfg.locations[keeper["location"]].full_path(keeper["relpath"])
                         kst = _stat(kpath)
@@ -299,6 +339,56 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
           f"{skipped} skipped, {failed} failed" + (", stopped at limit" if truncated and not was_cancelled else "")
           + (", cancelled (run apply again to resume)" if was_cancelled and not dry_run else "")
           + (", cancelled" if was_cancelled and dry_run else ""))
+
+
+def _valid_hash(f) -> str | None:
+    """The catalogue's full hash of a file row, if it is still valid for the recorded mtime."""
+    if f["full_hash"] and f["hashed_mtime_ns"] is not None and f["hashed_mtime_ns"] == f["mtime_ns"]:
+        return f["full_hash"]
+    return None
+
+
+def _cull_one(cfg: Config, it, src: str, dst: str, dry_run: bool, hash_src) -> tuple[str, str, str | None]:
+    """Move one file the owner chose to delete (cull plan) to quarantine. Returns (status, message, hash).
+
+    No keeper: the checks are that the file is a target or media-master file, unchanged since it was
+    catalogued (size + mtime, and the catalogue hash if one is recorded), and that its hash is recorded."""
+    role = cfg.role_of(it["location"], it["relpath"], it["kind"])
+    known = _valid_hash(it)
+    if role not in CULL_ROLES:
+        return "skipped", f"location role is {role}: only target or media-master files can be culled", None
+    if _in_quarantine_tree(src):
+        return "skipped", "source is inside a quarantine folder", None
+    sst = _stat(src)
+    if sst is None:
+        dst_st = _lstat(dst)
+        if dst_st is None:
+            return "skipped", "source missing", None
+        # an earlier run moved it but stopped before recording the move (rename keeps size and mtime)
+        if (stat_mod.S_ISREG(dst_st.st_mode) and dst_st.st_size == it["size"]
+                and dst_st.st_mtime_ns == it["mtime_ns"]):
+            h = _full_hash(dst)
+            if known is None or h == known:
+                if dry_run:
+                    return "skipped", "already in quarantine from an interrupted run (apply will record it)", h
+                return "moved", "found in quarantine: an earlier run stopped before recording it", h
+        return "skipped", "source missing; a different file is at the quarantine path", None
+    if not stat_mod.S_ISREG(sst.st_mode):
+        return "skipped", "source is not a regular file", None
+    if sst.st_size != it["size"] or sst.st_mtime_ns != it["mtime_ns"]:
+        return "skipped", "source changed since it was catalogued (rescan, then select it again)", None
+    h = hash_src(sst)
+    if known is not None and h != known:
+        return "skipped", "source hash differs from the catalogue (modified since hashing)", None
+    if os.path.exists(long_path(dst)):
+        return "skipped", "destination exists", h
+    if _sig(_stat(src)) != _sig(sst):
+        return "skipped", "source changed during verify", h
+    if dry_run:
+        return "would move", "", h
+    os.makedirs(long_path(os.path.dirname(dst)), exist_ok=True)
+    os.rename(long_path(src), long_path(dst))
+    return "moved", "", h
 
 
 def _stat(path: str):
@@ -499,7 +589,9 @@ def purge_quarantine(cfg: Config, con: sqlite3.Connection, plan_id: str, locatio
     days = cfg.quarantine_days if min_age_days is None else float(min_age_days)
     if days < 0:
         raise PlanError("min_age_days must be >= 0")
-    q = ("SELECT a.*, f.location, f.relpath, f.size, pi.group_hash FROM actions a JOIN files f ON f.id=a.file_id "
+    cull = plan_kind(con, plan_id) == "cull"
+    q = ("SELECT a.*, f.location, f.relpath, f.size, f.kind, f.mtime_ns AS f_mtime, pi.group_hash "
+         "FROM actions a JOIN files f ON f.id=a.file_id "
          "LEFT JOIN plan_items pi ON pi.plan_id=a.plan_id AND pi.file_id=a.file_id "
          "WHERE a.plan_id=? AND a.status='moved'")
     args: list = [plan_id]
@@ -542,7 +634,9 @@ def purge_quarantine(cfg: Config, con: sqlite3.Connection, plan_id: str, locatio
                 if a["message"] == PURGING and _lstat(dst) is None:
                     # an earlier run deleted it (all checks passed) but stopped before recording that
                     status, msg = "purged", "deleted by Empty quarantine (recorded after an interrupted run)"
-                elif a["location"] not in cfg.locations or cfg.role_of(a["location"], a["relpath"]) != "target":
+                elif cull:
+                    status, msg = _purge_cull_one(cfg, con, a, plan_id)
+                elif a["location"] not in cfg.locations or cfg.role_of(a["location"], a["relpath"], a["kind"]) != "target":
                     msg = "not purged: file is not from a target location"
                 elif h is None or a["full_hash"] != h:
                     msg = "not purged: action is not part of this plan's groups"
@@ -612,6 +706,39 @@ def _lstat(path: str):
         return os.lstat(long_path(path))
     except OSError:
         return None
+
+
+def _purge_cull_one(cfg: Config, con: sqlite3.Connection, a, plan_id: str) -> tuple[str, str]:
+    """Empty quarantine for a cull plan: the same path/link checks as for duplicates, but no kept copy (the
+    owner chose deletion). The quarantined file must match the size and hash recorded when it was moved;
+    it is re-hashed only if its size/mtime differ from that time (a rename keeps both)."""
+    dst = a["dst"]
+    if a["location"] not in cfg.locations:
+        return "moved", "not purged: location is disabled or unknown in the config"
+    if cfg.role_of(a["location"], a["relpath"], a["kind"]) not in CULL_ROLES:
+        return "moved", "not purged: file is not from a target or media-master location"
+    if not a["full_hash"]:
+        return "moved", "not purged: no hash was recorded when the file was moved"
+    if not _in_plan_quarantine(dst, plan_id):
+        return "moved", "not purged: path is not inside this plan's _CO_Quarantine folder"
+    if dst.lower() != _quarantine_dst(a["src"], plan_id, a["location"], a["relpath"]).lower():
+        return "moved", "not purged: path is not where apply put this file"
+    if not _no_links_below_qroot(dst):
+        return "moved", "not purged: a quarantine folder on the path is a link/junction (or missing)"
+    dst_st = _lstat(dst)
+    if dst_st is None:
+        return "moved", "not purged: quarantined file missing"
+    if not stat_mod.S_ISREG(dst_st.st_mode) or (getattr(dst_st, "st_file_attributes", 0) & 0x400):
+        return "moved", "not purged: quarantined path is not a regular file"
+    if dst_st.st_size != a["size"]:
+        return "moved", "not purged: quarantined file size differs"
+    if dst_st.st_mtime_ns != a["f_mtime"] and _full_hash(dst) != a["full_hash"]:
+        return "moved", "not purged: quarantined file changed (hash differs from the one recorded at move)"
+    # intent first: if the process dies after the delete, the next run records it as purged
+    con.execute("UPDATE actions SET message=? WHERE id=?", (PURGING, a["id"]))
+    con.commit()
+    os.remove(long_path(dst))
+    return "purged", "deleted by Empty quarantine (cull plan)"
 
 
 def _keeper_ok(kpath: str, kst, keeper, h: str, memo: dict) -> bool:

@@ -59,7 +59,32 @@ CREATE TABLE IF NOT EXISTS plan_items_base (
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, args_json TEXT, status TEXT NOT NULL, started REAL, ended REAL,
   log_path TEXT, summary TEXT);
+
+-- Phase M (additive only: new tables, never ALTER existing ones)
+-- plan type; a plan without a row here is a 'dedup' plan. kind in dedup | cull (| file, Phase M3)
+CREATE TABLE IF NOT EXISTS plan_kind (
+  plan_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'dedup');
+-- junk triage signals per photo/video (cottage/triage.py); recomputed when the file's size/mtime change.
+-- score 0-100 = likelihood of junk; reasons = JSON list of the rules that fired; sig_json = raw signals
+-- (rescoring needs no file access); tags = ',tag1,tag2,' for the UI tabs; faces NULL = not detected
+CREATE TABLE IF NOT EXISTS triage (
+  file_id INTEGER PRIMARY KEY, source TEXT, score INTEGER, faces INTEGER, face_area REAL, reasons TEXT,
+  model_version TEXT, at REAL, size INTEGER, mtime_ns INTEGER, tags TEXT, sig_json TEXT);
+CREATE INDEX IF NOT EXISTS ix_triage_score ON triage(score);
+CREATE INDEX IF NOT EXISTS ix_triage_source ON triage(source, score);
+-- the owner's draft selection on the Triage page, and files the owner marked 'not junk'
+CREATE TABLE IF NOT EXISTS triage_selection (file_id INTEGER PRIMARY KEY, added REAL);
+CREATE TABLE IF NOT EXISTS triage_keep (file_id INTEGER PRIMARY KEY, at REAL);
 """
+
+
+def plan_kind(con: sqlite3.Connection, plan_id: str) -> str:
+    """'dedup' (default) or 'cull' (or 'file'). Works on catalogues created before Phase M."""
+    try:
+        r = con.execute("SELECT kind FROM plan_kind WHERE plan_id=?", (plan_id,)).fetchone()
+    except sqlite3.OperationalError:  # read-only connection on a catalogue without the table
+        return "dedup"
+    return r[0] if r else "dedup"
 
 
 def connect(db_path: str) -> sqlite3.Connection:

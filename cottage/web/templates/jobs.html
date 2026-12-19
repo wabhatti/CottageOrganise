@@ -22,10 +22,18 @@ No location selected = all locations.</p>
 <button type="submit">Read photo/video metadata</button></form>
 
 <form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="plan">
-<h3>Build plan</h3>
+<h3>Build duplicate plan</h3>
 <label>Kinds<select name="kinds" multiple size="8">{% for k in kinds %}<option>{{ k }}</option>{% endfor %}</select></label>
 <label>Plan name<input name="name" maxlength="100"></label>
 <button type="submit">Build plan + report</button></form>
+
+<form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="triage">
+<h3>Junk triage</h3>
+<label>Locations<select name="locations" multiple size="8">{% for l in locations %}<option value="{{ l.name }}">{{ l.name }}</option>{% endfor %}</select></label>
+<label>Kinds<select name="kinds" multiple size="2">{% for k in triage_kinds %}<option>{{ k }}</option>{% endfor %}</select></label>
+<label>Limit (files to face-check this run)<input name="limit" type="number" min="0" style="width:8em"></label>
+<span class="muted">Reads each photo once (face detection on its thumbnail); resumable.</span>
+<button type="submit">Start triage</button></form>
 </div>
 <h2>History</h2>
 {{ job_table(jobs) }}

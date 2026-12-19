@@ -1,0 +1,46 @@
+{% extends "base.html" %}{% from "_macros.html" import pager %}
+{% block title %}Triage - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Junk triage: photos &amp; videos</h1>
+<p class="muted">Sorted by junk score (0-100, higher = more likely junk). Click a picture to select it, shift-click to
+select a range. Nothing is deleted here: <b>Create delete plan</b> builds a plan that you dry-run and apply like any
+other (files go to _CO_Quarantine first). Run <a href="/jobs">Junk triage</a> to score new files.</p>
+<nav class="tabs">{% for k, t in tabs %}<a href="/triage?tab={{ k }}" class="{{ 'on' if f.tab == k }}">{{ t }} <span class="muted">{{ "{:,}".format(counts.get(k, 0)) }}</span></a>{% endfor %}</nav>
+<form method="get" class="filters"><input type="hidden" name="tab" value="{{ f.tab }}">
+<label>Location <select name="loc"><option value="">all</option>{% for l in locations %}<option {{ 'selected' if f.loc==l }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Folder text <input name="q" value="{{ f.q }}"></label>
+<label>Min score <input name="min" type="number" min="0" max="100" value="{{ f.min }}" style="width:5em"></label>
+<label>Has faces <select name="faces"><option value="">any</option><option value="yes" {{ 'selected' if f.faces=='yes' }}>yes</option><option value="no" {{ 'selected' if f.faces=='no' }}>no</option></select></label>
+<label>Year <select name="year"><option value="">any</option>{% for y in years %}<option {{ 'selected' if f.year==y }}>{{ y }}</option>{% endfor %}</select></label>
+<button type="submit">Apply</button> <a href="/triage?tab={{ f.tab }}">reset</a>
+</form>
+<div id="selbar" class="selbar" data-filter="{{ base_qs }}" data-csrf="{{ csrf }}" data-n="{{ n }}">
+<span>Selected: <b id="seln">{{ "{:,}".format(sel.n) }}</b> files, <b id="selgb">{{ "%.2f"|format(sel.gb) }}</b> GB</span>
+<button type="button" data-sel="page">Select all on page</button>
+<button type="button" data-sel="unpage">Unselect page</button>
+<button type="button" data-sel="filter">Select all matching ({{ "{:,}".format(n) }} files, {{ "%.2f"|format(b/1e9) }} GB)</button>
+<button type="button" data-sel="clear">Clear selection</button>
+{% if f.tab != 'kept' %}<button type="button" data-sel="keep">Not junk: selected on this page</button>{% endif %}
+<a class="btn danger" href="/triage/confirm">Create delete plan&hellip;</a>
+</div>
+{{ pager(pg, "/triage", base_qs) }}
+<div class="grid tri" id="trigrid">
+{% for r in rows %}
+<figure class="t{{ ' on' if r.sel }}" data-id="{{ r.id }}" data-path="{{ r.path }}" data-thumb="{{ r.thumb }}">
+<div class="tw"><img loading="lazy" src="{{ r.thumb }}?size=256" alt="" width="220" height="220">
+<span class="score s{{ (r.score // 25) if r.score < 100 else 3 }}">{{ r.score }}</span>
+{% if r.kind == 'video' %}<span class="vid">video {{ r.duration|dur }}</span>{% endif %}</div>
+<figcaption>
+<span class="badge grey">{{ r.source }}</span>{% if r.faces is not none %} <span class="muted">{{ r.faces }} face{{ '' if r.faces == 1 else 's' }}</span>{% endif %}
+{% if r.master %}<span class="badge keep">master</span>{% endif %}
+<ul class="why">{% for x in r.reasons[:3] %}<li>{{ x }}</li>{% endfor %}</ul>
+<div class="p">{{ r.path }}</div>
+<div class="meta">{{ r.size|size }}{% if r.date %} &middot; {{ r.date }} <span class="muted">({{ r.date_source }})</span>{% endif %}{% if r.dims %} &middot; {{ r.dims }}{% endif %}</div>
+<button type="button" class="tv">view</button>
+{% if f.tab == 'kept' %}<button type="button" class="tk" data-undo="1">undo not junk</button>{% else %}<button type="button" class="tk">not junk</button>{% endif %}
+</figcaption></figure>
+{% else %}<p class="muted">Nothing here{% if not counts.get('all') %} yet: run <a href="/jobs">Junk triage</a> first{% endif %}.</p>{% endfor %}
+</div>
+{{ pager(pg, "/triage", base_qs) }}
+<script src="/static/triage.js"></script>
+{% endblock %}

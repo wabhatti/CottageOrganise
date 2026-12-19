@@ -1,5 +1,5 @@
 <#
-  Downloads ExifTool, FFmpeg (ffmpeg/ffprobe) and Czkawka CLI into <project>\tools\.
+  Downloads ExifTool, FFmpeg (ffmpeg/ffprobe), Czkawka CLI and the YuNet face-detection model into <project>\tools\.
   Windows PowerShell 5.1 compatible. Idempotent: skips tools already present unless -Force.
   Usage: powershell -ExecutionPolicy Bypass -File scripts\get_tools.ps1 [-Force]
 #>
@@ -118,9 +118,25 @@ try {
         $Versions['czkawka'] = @("version $($rel.tag_name)", "source $($asset.browser_download_url)", "sha256 $sum")
     }
 
+    # ---------------- YuNet face-detection model (OpenCV Zoo; used by junk triage) ----------------
+    # Official repository github.com/opencv/opencv_zoo, models/face_detection_yunet (MIT licence).
+    $yn = Join-Path $Tools 'models\face_detection_yunet_2023mar.onnx'
+    $ynSha = '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
+    if ((Test-Path $yn) -and -not $Force) { Say "yunet model present - skipping" }
+    else {
+        $url = 'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx'
+        $dl = Join-Path $Tmp 'yunet.onnx'
+        Get-Web $url $dl
+        $sum = Sha256 $dl
+        Assert-Sha $sum $ynSha 'face_detection_yunet_2023mar.onnx'
+        New-Item -ItemType Directory -Force -Path (Split-Path $yn) | Out-Null
+        Copy-Item $dl $yn -Force
+        $Versions['yunet'] = @("version face_detection_yunet_2023mar", "source $url", "sha256 $sum")
+    }
+
     # ---------------- VERSIONS.txt ----------------
     $out = @()
-    foreach ($k in 'exiftool', 'ffmpeg', 'czkawka') {
+    foreach ($k in 'exiftool', 'ffmpeg', 'czkawka', 'yunet') {
         if ($Versions.ContainsKey($k)) { $out += "[$k]"; $out += $Versions[$k]; $out += '' }
     }
     Set-Content -Path $VersionsFile -Value $out -Encoding UTF8

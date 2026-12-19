@@ -57,6 +57,14 @@ While the plan is still a draft (nothing applied yet) you can adjust it:
 
 **Step 6 - Empty quarantine (permanent).** Once the waiting period is over, the **Empty quarantine...** button for each drive becomes active (before then it shows the date it becomes available). Click it, then type the plan id exactly to enable **Delete permanently**. This cannot be undone. A file whose kept copy is missing or changed is left alone.
 
+### Photos and videos: junk triage (Phase M)
+
+For photos and videos, `001-F\Organised_Multimedia\PicsnVids` is the single master: a copy anywhere else on either PC (WR-WK-002 included) can be planned as a duplicate, and a master copy is always the one kept. Other file kinds keep the old roles. The NAS is switched off (`enabled = false`) for now.
+
+1. **Jobs -> Junk triage** (optionally pick locations and a limit). It reads each photo once, finds faces on its thumbnail and gives every photo/video a junk score 0-100 with the reasons. It can be stopped and resumed. Run **Media dates** first for better scores.
+2. **Triage** page: tabs WhatsApp, Facebook, X/Twitter, Other social, Screenshots, Downloaded videos, No people, All. Click pictures to select them (shift-click for a range), or **Select all on page / all matching**. The selection is kept while you move between pages and tabs. **not junk** hides a picture from the lists (see the *Not junk* tab to undo).
+3. **Create delete plan...** shows the files and GB per drive, including identical copies elsewhere that are added automatically. Creating it makes a draft *delete (cull)* plan: then **Dry run -> Apply** on the plan page (files go to `_CO_Quarantine`), and **Empty quarantine** after the waiting period, exactly as for duplicates. A delete plan is the only way the app removes a file from PicsnVids.
+
 ## 4. Changing settings
 
 Edit `D:\Apps\CottageOrganizer\config\cottage.toml` in Notepad, save, then stop and restart the app.
@@ -65,6 +73,8 @@ Edit `D:\Apps\CottageOrganizer\config\cottage.toml` in Notepad, save, then stop 
 - **Protect a folder:** inside that location's block add `protected_paths = ["Folder\\Sub"]` (path relative to the location root). Duplicates there are reported, never moved.
 - **Software folder pattern:** add to `bundle_paths` under `[settings]`, for example `"*mytool*\\*"`. Duplicates inside matching paths are left in place.
 - **Waiting period:** change `quarantine_days = 7` under `[settings]`.
+- **Switch a location off:** add `enabled = false` to its block (it is then ignored everywhere).
+- **Photo/video master:** `[media]` section, `master = { location = "001-F", path = "Organised_Multimedia\\PicsnVids" }`.
 
 ## 5. Command-line equivalents
 
@@ -82,6 +92,8 @@ Run as `D:\Apps\CottageOrganizer\.venv\Scripts\cottage.exe <command>`. Add `--he
 | `undo <plan_id>` | Restore everything the plan moved |
 | `restore <plan_id> [--ids ...] [--folder PATH]` | Restore selected files or a folder |
 | `purge <plan_id> --confirm <plan_id> [--location 001-E]` | Empty quarantine (permanent) |
+| `triage [--location A,B] [--kinds image,video] [--limit N] [--no-faces]` | Score photos/videos as likely junk |
+| `cull [--ids 1,2,3] [--name "label"]` | Build a delete plan from ids or the Triage selection |
 | `status` | Catalogue summary |
 | `serve [--port N] [--no-browser]` | Start the web app |
 

@@ -8,10 +8,13 @@ import sqlite3
 import time
 from collections import defaultdict
 
-from .config import Config
+from .config import ABSENT, MEDIA_MASTER, Config
 
 _COPY_RE = re.compile(r" - copy|\(copy\)|_copy|copy of | \(\d+\)", re.I)
 _MEDIA_KINDS = ("image", "video")
+# role of a non-keeper copy, by the copy's own role (only 'dup' is ever moved by a dedup plan)
+ROLE_OF_COPY = {"target": "dup", "reference": "reference_dup", "protected": "protected_dup",
+                MEDIA_MASTER: "master_dup"}
 # A target copy whose folder also holds any of these is part of an app install, help system or saved web
 # page: moving it would break that bundle, so it is reported as 'bundle_skip' and never quarantined.
 DEFAULT_BUNDLE_EXTS = (
@@ -44,7 +47,8 @@ def _parent(relpath: str) -> str:
 def bundle_dirs(cfg: Config, con: sqlite3.Connection) -> set[tuple[str, str]]:
     """(location, folder) pairs on target locations whose folder holds an app/web file."""
     exts = [e.lower() for e in (getattr(cfg, "bundle_exts", None) or DEFAULT_BUNDLE_EXTS)]
-    targets = [n for n, l in cfg.locations.items() if l.role == "target"]
+    # with a [media] section photos/videos on every enabled location can be targets
+    targets = [n for n, l in cfg.locations.items() if l.role == "target" or getattr(cfg, "media_kinds", ())]
     if not targets or not exts:
         return set()
     q = ("SELECT location, relpath FROM files WHERE missing=0 AND location IN (%s) AND ext IN (%s)"
@@ -66,15 +70,18 @@ def _sort_key(cfg: Config, row) -> tuple:
 
 
 def choose_keeper(cfg: Config, members: list) -> tuple[object, str]:
-    """Return (keeper_row, keeper_reason). members are sqlite rows with a 'role' attribute attached via dict."""
+    """Return (keeper_row, keeper_reason). members are dicts with the file's role in '_role'."""
     by_role = defaultdict(list)
     for m in members:
         by_role[m["_role"]].append(m)
+    masters = by_role.get(MEDIA_MASTER, [])
+    if masters:  # photos/videos: a copy in the media master folder is always kept
+        return min(masters, key=lambda r: _sort_key(cfg, r)), "media master"
     refs = by_role.get("reference", [])
     if refs:
         why = "reference"
         pool = refs
-        if members[0]["kind"] in _MEDIA_KINDS:
+        if members[0]["kind"] in _MEDIA_KINDS and getattr(cfg, "media_master", None) is None:
             mref = [m for m in refs if cfg.locations[m["location"]].media_reference]
             if mref:
                 pool, why = mref, "media master"
@@ -107,10 +114,11 @@ def make_plan(cfg: Config, con: sqlite3.Connection, kinds: list[str] | None, nam
 
     for h in hashes:
         rows = [dict(r) for r in con.execute(f"SELECT * FROM files WHERE full_hash=? AND {valid}", [h] + params)]
+        for r in rows:
+            r["_role"] = cfg.role_of(r["location"], r["relpath"], r["kind"])
+        rows = [r for r in rows if r["_role"] != ABSENT]  # disabled / unknown locations: treated as absent
         if len(rows) < 2:
             continue
-        for r in rows:
-            r["_role"] = cfg.role_of(r["location"], r["relpath"])
         if not any(r["_role"] == "target" for r in rows):
             continue
         keeper, why = choose_keeper(cfg, rows)
@@ -121,7 +129,7 @@ def make_plan(cfg: Config, con: sqlite3.Connection, kinds: list[str] | None, nam
                 role = "keep"
                 reason = f"keeper: {why} copy in {kloc}"
             else:
-                role = {"target": "dup", "reference": "reference_dup", "protected": "protected_dup"}[r["_role"]]
+                role = ROLE_OF_COPY[r["_role"]]
                 reason = f"copy of keeper in {kloc} ({keeper['_role']})"
                 if role == "dup" and ((r["location"], _parent(r["relpath"])) in bundles
                                       or cfg.in_bundle_path(r["relpath"])):
@@ -149,5 +157,5 @@ def make_plan(cfg: Config, con: sqlite3.Connection, kinds: list[str] | None, nam
     for loc, b in sorted(reclaim_loc.items(), key=lambda x: -x[1]):
         print(f"  {loc}: {b / 1e9:.2f} GB")
     print(f"  report-only: {counts.get('reference_dup', 0)} reference_dup, {counts.get('protected_dup', 0)} protected_dup, "
-          f"{counts.get('bundle_skip', 0)} bundle_skip")
+          f"{counts.get('master_dup', 0)} master_dup, {counts.get('bundle_skip', 0)} bundle_skip")
     return pid

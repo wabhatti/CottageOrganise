@@ -1,12 +1,19 @@
 {% extends "base.html" %}{% from "_macros.html" import pager, csrf_field %}
 {% block title %}Plan {{ plan.id }} - CottageOrganizer{% endblock %}
 {% block body %}
-<h1>Plan {{ plan.id }}</h1>
+<h1>{{ 'Delete plan' if pkind == 'cull' else 'Plan' }} {{ plan.id }}</h1>
+{% if pkind == 'cull' %}<p class="muted">Files you selected on the <a href="/triage">Triage</a> page (plus identical copies). Apply moves them to _CO_Quarantine; they are deleted only by Empty quarantine after the waiting period.</p>{% endif %}
 <div class="muted">Status: {{ plan.status }} &middot; created {{ plan.created }} &middot; <a href="/plans/{{ plan.id }}/folders">folders &amp; overlap</a> &middot; <a href="/quarantine/{{ plan.id }}">quarantine</a></div>
 <div class="cards">
+{% if pkind == 'cull' %}
+<div class="card"><b>{{ "{:,}".format(totals.dup_files) }}</b>files to delete (via quarantine)</div>
+<div class="card"><b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>to reclaim</div>
+{% else %}
 <div class="card"><b>{{ "{:,}".format(totals.groups) }}</b>duplicate groups</div>
 <div class="card"><b>{{ "{:,}".format(totals.dup_files) }}</b>dup files (to quarantine)</div>
 <div class="card"><b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>reclaimable on targets</div>
+{% if totals.master_dup %}<div class="card"><b>{{ "{:,}".format(totals.master_dup) }}</b>duplicates inside the media master (report only)</div>{% endif %}
+{% endif %}
 <div class="card"><b>{{ "{:,}".format(totals.ref_dup) }}</b>reference dups (report only)</div>
 <div class="card"><b>{{ "{:,}".format(totals.prot_dup) }}</b>protected dups (report only)</div>
 <div class="card"><b>{{ "{:,}".format(totals.bundle_n) }}</b>left in app/help folders ({{ "%.2f"|format(totals.bundle_bytes/1e9) }} GB)</div>
@@ -57,16 +64,18 @@
 <div class="row">
 {% for i in g.members %}
 {% set m = media.get(i.file_id) %}{% set q = moved.get(i.file_id) %}
-<figure class="c {{ 'keep' if i.role=='keep' else i.role }}" data-hash="{{ g.hash }}" data-path="{{ i.path }}" data-size="{{ i.size|size }}"
+<figure class="c {{ 'keep' if i.role=='keep' else i.role }}" data-hash="{{ g.hash if g.hash|length == 64 else '' }}" data-path="{{ i.path }}" data-size="{{ i.size|size }}"
  data-role="{{ i.role }}" data-reason="{{ i.reason or '' }}" data-loc="{{ i.location }}"
  data-date="{{ (m.capture_dt ~ ' (' ~ m.date_source ~ ')') if m and m.capture_dt else '' }}"
  data-dims="{{ (m.width ~ 'x' ~ m.height) if m and m.width else '' }}" data-dur="{{ m.duration_s|dur if m else '' }}"{% if q %} data-qpath="{{ q }}"{% endif %}>
-<img loading="lazy" src="/thumb/{{ g.hash }}?size=256" alt="" width="200" height="200" class="th">
+<img loading="lazy" src="{{ ('/thumb/' ~ g.hash) if g.hash|length == 64 else ('/thumb/file/' ~ i.file_id) }}?size=256" alt="" width="200" height="200" class="th">
 <figcaption>
 {% if i.role=='keep' %}<span class="badge keep">kept copy</span>
 {% elif i.role=='dup' %}{% if q %}<span class="badge dup">quarantined</span>{% else %}<span class="badge dup">to quarantine</span>{% endif %}
 {% elif i.role=='bundle_skip' %}<span class="badge grey">left in place</span>
 {% elif i.role=='skipped' %}<span class="badge grey">skipped (adjusted)</span>
+{% elif i.role=='cull' %}{% if q %}<span class="badge dup">quarantined</span>{% else %}<span class="badge dup">to delete</span>{% endif %}
+{% elif i.role=='master_dup' %}<span class="badge blue">master duplicate (report only)</span>
 {% else %}<span class="badge blue">report only</span>{% endif %}
 <span class="loc">{{ i.location }}</span>
 <div class="p">{{ i.path }}</div>

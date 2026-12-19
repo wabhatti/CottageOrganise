@@ -14,10 +14,11 @@ from collections import defaultdict
 
 from .apply import PlanError
 from .config import Config
-from .plan import DEFAULT_BUNDLE_EXTS
+from .db import plan_kind
+from .plan import DEFAULT_BUNDLE_EXTS, ROLE_OF_COPY
 
 OPS = ("skip_group", "skip_folder", "keep_file")
-_ROLE_OF_LOC = {"target": "dup", "reference": "reference_dup", "protected": "protected_dup"}
+_ROLE_OF_LOC = ROLE_OF_COPY
 
 
 def _plan(con: sqlite3.Connection, plan_id: str):
@@ -41,6 +42,8 @@ def check_adjustable(con: sqlite3.Connection, plan_id: str) -> None:
 
 def _check(con: sqlite3.Connection, plan_id: str) -> None:
     plan = _plan(con, plan_id)
+    if plan_kind(con, plan_id) != "dedup":
+        raise PlanError(f"refusing: plan {plan_id} is a {plan_kind(con, plan_id)} plan; only duplicate plans can be adjusted")
     if plan["status"] != "draft":
         raise PlanError(f"refusing: plan {plan_id} has status {plan['status']!r}; only draft plans can be adjusted")
     if con.execute("SELECT 1 FROM actions WHERE plan_id=? LIMIT 1", (plan_id,)).fetchone():
@@ -238,7 +241,7 @@ def recompute(cfg: Config, con: sqlite3.Connection, plan_id: str) -> dict:
                     eff[m["file_id"]] = ("keep", f"keeper: chosen by adjustment #{ko['id']} (copy in {nloc})")
                     continue
                 if m["role"] == "keep":
-                    lrole = cfg.role_of(m["location"], m["relpath"]) if m["location"] in cfg.locations else "reference"
+                    lrole = cfg.role_of(m["location"], m["relpath"], m["kind"])  # 'absent' -> reference_dup
                     role = _ROLE_OF_LOC.get(lrole, "reference_dup")
                     reason = f"copy of keeper in {nloc} (adjustment #{ko['id']}); was the planned keeper"
                     if role == "dup" and _in_bundle(cfg, con, m["location"], m["relpath"]):

@@ -51,8 +51,13 @@ def _kind_sql(kinds: list[str] | None, alias: str = "") -> tuple[str, list]:
     return f" AND {alias}kind IN ({','.join('?' * len(kinds))})", list(kinds)
 
 
-def _has_target(cfg: Config, members: list[tuple]) -> bool:
-    return any(cfg.role_of(m[1], m[2]) == "target" for m in members)
+def _has_target(cfg: Config, members: list[tuple], kind_idx: int) -> bool:
+    return any(cfg.role_of(m[1], m[2], m[kind_idx]) == "target" for m in members)
+
+
+def _enabled(cfg: Config, rows: list[tuple]) -> list[tuple]:
+    """Rows of disabled / unknown locations are treated as absent."""
+    return [m for m in rows if m[1] in cfg.locations]
 
 
 def _size_candidates(cfg: Config, con: sqlite3.Connection, kinds: list[str] | None) -> list[tuple]:
@@ -60,13 +65,18 @@ def _size_candidates(cfg: Config, con: sqlite3.Connection, kinds: list[str] | No
     ks, kp = _kind_sql(kinds)
     kf, kfp = _kind_sql(kinds, "f.")
     sql = (
-        "SELECT f.id, f.location, f.relpath, f.size, f.mtime_ns, f.partial_hash, f.hashed_mtime_ns "
+        "SELECT f.id, f.location, f.relpath, f.size, f.mtime_ns, f.partial_hash, f.hashed_mtime_ns, f.kind "
         "FROM files f JOIN (SELECT size FROM files WHERE missing=0 AND size>0" + ks +
         " GROUP BY size HAVING COUNT(*)>=2) g ON f.size=g.size WHERE f.missing=0" + kf)
     by_size: dict[int, list[tuple]] = defaultdict(list)
     for r in con.execute(sql, kp + kfp):
         by_size[r[3]].append(tuple(r))
-    return [m for ms in by_size.values() if _has_target(cfg, ms) for m in ms]
+    out = []
+    for ms in by_size.values():
+        ms = _enabled(cfg, ms)
+        if len(ms) >= 2 and _has_target(cfg, ms, 7):
+            out += ms
+    return out
 
 
 def _collision_candidates(cfg: Config, con: sqlite3.Connection, kinds: list[str] | None) -> list[tuple]:
@@ -75,7 +85,7 @@ def _collision_candidates(cfg: Config, con: sqlite3.Connection, kinds: list[str]
     ks, kp = _kind_sql(kinds)
     kf, kfp = _kind_sql(kinds, "f.")
     sql = (
-        "SELECT f.id, f.location, f.relpath, f.size, f.mtime_ns, f.full_hash, f.hashed_mtime_ns, f.partial_hash "
+        "SELECT f.id, f.location, f.relpath, f.size, f.mtime_ns, f.full_hash, f.hashed_mtime_ns, f.partial_hash, f.kind "
         "FROM files f JOIN (SELECT size, partial_hash FROM files WHERE missing=0 AND size>0" + valid + ks +
         " GROUP BY size, partial_hash HAVING COUNT(*)>=2) g "
         "ON f.size=g.size AND f.partial_hash=g.partial_hash "
@@ -83,7 +93,12 @@ def _collision_candidates(cfg: Config, con: sqlite3.Connection, kinds: list[str]
     groups: dict[tuple, list[tuple]] = defaultdict(list)
     for r in con.execute(sql, kp + kfp):
         groups[(r[3], r[7])].append(tuple(r))
-    return [m for ms in groups.values() if _has_target(cfg, ms) for m in ms]
+    out = []
+    for ms in groups.values():
+        ms = _enabled(cfg, ms)
+        if len(ms) >= 2 and _has_target(cfg, ms, 8):
+            out += ms
+    return out
 
 
 # ---- execution -------------------------------------------------------------------------------

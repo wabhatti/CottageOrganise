@@ -8,6 +8,7 @@
 <p id="jobsummary" class="summary">{{ job.summary }}</p>
 {% if job.active %}<form method="post" action="/jobs/{{ job.id }}/cancel" id="jobcancel">{{ csrf_field() }}
 <button type="submit">Cancel (stops at the next safe point)</button></form>{% endif %}
+{% if job.kind in ('plan', 'cull_plan') and job.summary.startswith('plan ') %}<p><a href="/plans/{{ job.summary.split()[1] }}">open plan {{ job.summary.split()[1] }}</a></p>{% endif %}
 {% if job.args.plan_id %}<p><a href="/plans/{{ job.args.plan_id }}">plan {{ job.args.plan_id }}</a> &middot;
 <a href="/quarantine/{{ job.args.plan_id }}">quarantine</a></p>{% endif %}
 <h2>Log</h2>
