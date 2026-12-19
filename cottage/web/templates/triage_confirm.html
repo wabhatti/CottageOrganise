@@ -16,6 +16,7 @@
 <table><tr><th>Location</th><th>Root</th><th class="n">Files</th><th class="n">GB</th></tr>
 {% for r in pv.by_location %}<tr><td>{{ r.location }}</td><td><code>{{ r.root }}</code></td><td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ "%.2f"|format(r.bytes/1e9) }}</td></tr>{% endfor %}</table>
 <form method="post" action="/triage/plan" class="box" style="max-width:520px">{{ csrf_field() }}
+<input type="hidden" name="sig" value="{{ sig }}"><input type="hidden" name="expect_files" value="{{ pv.files }}"><input type="hidden" name="expect_bytes" value="{{ pv.bytes }}">
 <label>Plan name<input name="name" maxlength="100" value="junk"></label>
 <p class="muted">This only creates a draft plan. On the plan page: <b>Dry run</b> &rarr; <b>Apply</b> (moves the files to _CO_Quarantine) &rarr; <b>Empty quarantine</b> after {{ "the waiting period" }}. You can restore at any time before emptying.</p>
 <button type="submit" class="danger">Create delete plan</button> <a href="/triage">back</a>

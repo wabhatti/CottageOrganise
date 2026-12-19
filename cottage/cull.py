@@ -9,6 +9,7 @@ can leave the master.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -32,9 +33,27 @@ def _valid(r) -> str | None:
     return h if h and r["hashed_mtime_ns"] is not None and r["hashed_mtime_ns"] == r["mtime_ns"] else None
 
 
+def cullable(cfg: Config, r) -> bool:
+    """Only photos/videos (the [media] kinds) on a target location or in the media master can be culled."""
+    return cfg.is_media(r["kind"]) and cfg.role_of(r["location"], r["relpath"], r["kind"]) in CULL_ROLES
+
+
+def group_of(r) -> str:
+    """plan_items.group_hash of a cull item: the verified full hash, or for a file without a valid hash
+    'id:<id>:<size>:<mtime_ns>' so apply can tell that the file still is what the owner selected."""
+    return _valid(r) or f"id:{r['id']}:{r['size']}:{r['mtime_ns']}"
+
+
+def selection_sig(file_ids) -> str:
+    """Fingerprint of a selection (the confirm page shows one; the plan is only made from the same one)."""
+    ids = ",".join(str(i) for i in sorted({int(i) for i in file_ids}))
+    return hashlib.sha256(ids.encode()).hexdigest()[:32]
+
+
 def collapse(cfg: Config, con: sqlite3.Connection, file_ids) -> dict:
     """Expand a selection with all identical copies. Read-only. Returns
-    {'rows': {file_id: row}, 'selected': n, 'added': n, 'refused': n} (refused = not cullable)."""
+    {'rows': {file_id: row}, 'selected': n, 'added': n, 'refused': n} (refused = not cullable).
+    Copies are added only through a full hash that is valid for both files (hashed at the current mtime)."""
     want = sorted({int(i) for i in file_ids})
     rows: dict[int, dict] = {}
     refused = 0
@@ -42,7 +61,7 @@ def collapse(cfg: Config, con: sqlite3.Connection, file_ids) -> dict:
     for ch in _chunks(want):
         for r in con.execute(f"SELECT * FROM files WHERE missing=0 AND id IN ({','.join('?' * len(ch))})", ch):
             r = dict(r)
-            if cfg.role_of(r["location"], r["relpath"], r["kind"]) not in CULL_ROLES:
+            if not cullable(cfg, r):
                 refused += 1
                 continue
             rows[r["id"]] = r
@@ -55,7 +74,7 @@ def collapse(cfg: Config, con: sqlite3.Connection, file_ids) -> dict:
             if r["id"] in rows or _valid(r) is None:
                 continue
             r = dict(r)
-            if cfg.role_of(r["location"], r["relpath"], r["kind"]) in CULL_ROLES:
+            if cullable(cfg, r):
                 rows[r["id"]] = r
     return {"rows": rows, "selected": selected, "added": len(rows) - selected, "refused": refused}
 
@@ -79,12 +98,21 @@ def preview(cfg: Config, con: sqlite3.Connection, file_ids) -> dict:
 
 
 def make_cull_plan(cfg: Config, con: sqlite3.Connection, file_ids, name: str | None = None,
-                   clear_selection: bool = True) -> str:
-    """Create a draft cull plan from the owner's selection (identical copies added). Returns the plan id."""
+                   clear_selection: bool = True, expect_files: int | None = None,
+                   expect_bytes: int | None = None) -> str:
+    """Create a draft cull plan from the owner's selection (identical copies added). Returns the plan id.
+    expect_files / expect_bytes: what the confirm page showed; the plan is refused if the catalogue now gives
+    a different result (e.g. a hash job finished in between)."""
     c = collapse(cfg, con, file_ids)
     rows = c["rows"]
     if not rows:
         raise PlanError("nothing to delete: the selection holds no file that can be culled")
+    nbytes = sum(r["size"] for r in rows.values())
+    if (expect_files is not None and expect_files != len(rows)) or \
+            (expect_bytes is not None and expect_bytes != nbytes):
+        raise PlanError(f"the selection now gives {len(rows):,} files ({nbytes / 1e9:.2f} GB), not the "
+                        f"{expect_files if expect_files is not None else '?'} files ({(expect_bytes or 0) / 1e9:.2f} GB) shown "
+                        "when you confirmed; review it again (Create delete plan)")
     pid = _new_plan_id(con)
     by_loc: dict[str, int] = defaultdict(int)
     by_kind: dict[str, int] = defaultdict(int)
@@ -92,7 +120,7 @@ def make_cull_plan(cfg: Config, con: sqlite3.Connection, file_ids, name: str | N
     sel = {int(i) for i in file_ids}
     items = []
     for r in sorted(rows.values(), key=lambda r: (r["location"], r["relpath"].lower())):
-        h = _valid(r) or f"id:{r['id']}"
+        h = group_of(r)
         groups.add(h)
         why = "selected by the owner" if r["id"] in sel else "identical copy of a selected file"
         items.append((pid, h, r["id"], "cull", why))

@@ -167,7 +167,8 @@ def _h_triage(cfg, con, a, cancel):
 
 def _h_cull_plan(cfg, con, a, cancel):
     from .cull import make_cull_plan
-    pid = make_cull_plan(cfg, con, a.get("file_ids") or [], a.get("name") or None)
+    pid = make_cull_plan(cfg, con, a.get("file_ids") or [], a.get("name") or None,
+                         expect_files=a.get("expect_files"), expect_bytes=a.get("expect_bytes"))
     return f"plan {pid} created (cull)"
 
 
@@ -210,6 +211,12 @@ def validate_args(cfg: Config, kind: str, args: dict) -> dict:
                 a[k] = [int(x) for x in (a[k] or [])]
             except (TypeError, ValueError):
                 raise PlanError(f"{k} must be integers") from None
+    for k in ("expect_files", "expect_bytes"):
+        if a.get(k) is not None:
+            try:
+                a[k] = int(a[k])
+            except (TypeError, ValueError):
+                raise PlanError(f"{k} must be a number") from None
     if a.get("limit") not in (None, ""):
         try:
             a["limit"] = max(0, int(a["limit"]))

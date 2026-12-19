@@ -60,7 +60,7 @@
       post('/triage/select', {op: 'clear'}).then(function () { setOn(all, false); });
     } else if (op === 'filter') {
       if (!window.confirm('Select all ' + Number(bar.dataset.n).toLocaleString() + ' files matching this tab and filter?')) return;
-      var raw = (bar.dataset.filter ? bar.dataset.filter + '&' : '') + 'op=add_filter';
+      var raw = (bar.dataset.filter ? bar.dataset.filter + '&' : '') + 'op=add_filter&expect=' + encodeURIComponent(bar.dataset.n);
       post('/triage/select', {_raw: raw}).then(function () { setOn(all, true); });
     } else if (op === 'keep') {
       var on = all.filter(function (f) { return f.classList.contains('on'); });

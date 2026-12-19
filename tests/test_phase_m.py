@@ -93,7 +93,8 @@ def test_role_of_per_kind(menv):
     assert cfg.role_of("REF", "x\\a.jpg") == "reference"               # kind unknown: today's behaviour
     assert cfg.role_of("F", "Organised\\Pics\\2015\\a.jpg", "video") == "media_master"
     assert cfg.role_of("F", "organised\\pics\\a.jpg", "image") == "media_master"  # case-insensitive
-    assert cfg.role_of("F", "Organised\\Pics\\a.txt", "document") == "target"
+    # non-media files in the master stay protected (the master replaced the old protected_paths entry)
+    assert cfg.role_of("F", "Organised\\Pics\\a.txt", "document") == "protected"
     assert cfg.role_of("F", "Organised\\PicsOther\\a.jpg", "image") == "target"
     assert cfg.role_of("T1", "Keep\\a.jpg", "image") == "protected"
     assert cfg.role_of("OFF", "a.jpg", "image") == "absent"
@@ -456,7 +457,11 @@ def test_triage_page_and_selection(tsite):
     assert r.json()["n"] == 2
     r = c.post("/triage/select", data={"op": "toggle", "ids": str(ids["shot"])}, headers=h)
     assert r.json()["n"] == 1
-    r = c.post("/triage/select", data={"op": "add_filter", "tab": "screenshots"}, headers=h)
+    # select all matching: refused unless the count the owner confirmed still matches (nothing is added)
+    assert c.post("/triage/select", data={"op": "add_filter", "tab": "screenshots"}, headers=h).status_code == 409
+    assert c.post("/triage/select", data={"op": "add_filter", "tab": "screenshots", "expect": "5"},
+                  headers=h).status_code == 409
+    r = c.post("/triage/select", data={"op": "add_filter", "tab": "screenshots", "expect": "1"}, headers=h)
     assert r.json()["n"] == 2
     assert c.post("/triage/select", data={"op": "bogus"}, headers=h).status_code == 400
     assert c.post("/triage/select", data={"op": "add", "ids": "x"}, headers=h).status_code == 400
@@ -467,7 +472,14 @@ def test_triage_page_and_selection(tsite):
     # confirm page shows the collapse, then create the plan via a job
     conf = c.get("/triage/confirm").text
     assert "identical copies added" in conf and "in the PicsnVids master" in conf
-    r = c.post("/triage/plan", data={"csrf": tok, "name": "junk"})
+    form_ = dict(re.findall(r'name="(sig|expect_files|expect_bytes)" value="([^"]*)"', conf))
+    assert set(form_) == {"sig", "expect_files", "expect_bytes"} and form_["expect_files"] == "3"
+    # the plan is made only from the selection the confirm page showed
+    assert c.post("/triage/plan", data={"csrf": tok, "name": "junk"}).status_code == 409
+    c.post("/triage/select", data={"op": "remove", "ids": str(ids["shot"])}, headers=h)
+    assert c.post("/triage/plan", data={"csrf": tok, "name": "junk", **form_}).status_code == 409
+    c.post("/triage/select", data={"op": "add", "ids": str(ids["shot"])}, headers=h)
+    r = c.post("/triage/plan", data={"csrf": tok, "name": "junk", **form_})
     jid = job_id(r)
     d, text = finish(app, c, jid)
     assert d["status"] == "done", text
@@ -497,3 +509,164 @@ def test_triage_job_from_jobs_page(tsite):
     assert d["status"] == "done", text and "files scored" in d["summary"]
     assert c.post("/jobs/start", data={"csrf": tok, "kind": "triage", "locations": "OFF"}).status_code == 400
     assert c.post("/jobs/start", data={"csrf": tok, "kind": "triage", "kinds": "document"}).status_code == 400
+
+
+# ---------------------------------------------------------------------------------------------- review fixes
+def test_master_path_non_media_and_prefix_edges(menv):
+    tmp, roots, cfg, con, add = menv
+    # a file in the master that is not a [media] kind (sidecar, unlisted extension, kind None) stays protected
+    for kind in ("document", "other", "sim_result", None):
+        assert cfg.role_of("F", "Organised\\Pics\\2015\\a.xmp", kind) == "protected", kind
+    assert cfg.role_of("F", "ORGANISED\\PICS", "other") == "protected"
+    # prefix look-alikes are not the master
+    assert cfg.role_of("F", "Organised\\Pics2\\a.jpg", "image") == "target"
+    assert cfg.role_of("F", "Organised\\Pics2\\a.txt", "document") == "target"
+    assert cfg.role_of("F", "Organised\\Pic\\a.jpg", "image") == "target"
+    long_rel = "Organised\\Pics\\" + "\\".join(["d" * 40] * 8) + "\\a.jpg"
+    assert cfg.role_of("F", long_rel, "image") == "media_master"
+    # a trailing backslash / forward slashes in the config path are normalised
+    t2 = tmp / "c2.toml"
+    t2.write_text(cfg.path.read_text().replace('path = "Organised\\\\Pics"', 'path = "Organised/Pics\\\\"'))
+    c2 = Config(t2)
+    assert c2.media_master == ("F", "organised\\pics")
+    assert c2.role_of("F", "Organised\\Pics\\a.jpg", "image") == "media_master"
+    assert c2.role_of("F", "Organised\\Pics2\\a.jpg", "image") == "target"
+
+
+def test_master_non_media_never_dedup_dup(menv):
+    """A non-media copy inside the master (e.g. .jfif not in [kinds]) whose twin sits on WR-WK-002 (reference
+    for non-media) must not become a 'dup' and be moved out of the master."""
+    tmp, roots, cfg, con, add = menv
+    d = b"jfif" * 200
+    m, pm = add("F", "Organised\\Pics\\2016\\a.jfif", d, "other")
+    r, _ = add("REF", "Downloads\\a.jfif", d, "other")
+    t, pt = add("T1", "x\\a.jfif", d, "other")
+    pid = make_plan(cfg, con, None, None)
+    ro = _roles(con, pid)
+    assert ro[r] == "keep" and ro[m] == "protected_dup" and ro[t] == "dup"
+    con.execute("UPDATE plan_items SET role='dup' WHERE plan_id=? AND file_id=?", (pid, m))  # forged row
+    con.commit()
+    apply_plan(cfg, con, pid)
+    assert pm.exists() and not pt.exists()
+
+
+def test_cull_refuses_non_media_selection_and_copies(menv):
+    tmp, roots, cfg, con, add = menv
+    d = b"same" * 100
+    img, pi = add("T1", "x\\a.jpg", d)
+    other, po = add("T1", "x\\a.jpg.bak", d, "other")      # identical bytes, not a photo/video
+    doc, pd_ = add("T1", "d\\a.txt", b"doc" * 30, "document")
+    c = collapse(cfg, con, [img, doc])
+    assert set(c["rows"]) == {img} and c["refused"] == 1
+    pid = make_cull_plan(cfg, con, [img, doc])
+    assert set(_roles(con, pid)) == {img}
+    # a forged cull item for a non-media file is refused by apply
+    con.execute("INSERT INTO plan_items(plan_id, group_hash, file_id, role, reason) VALUES (?,?,?,?,?)",
+                (pid, f"id:{doc}:90:0", doc, "cull", "forged"))
+    con.commit()
+    apply_plan(cfg, con, pid)
+    acts = {r["file_id"]: r for r in con.execute("SELECT * FROM actions WHERE plan_id=?", (pid,))}
+    assert acts[img]["status"] == "moved"
+    assert acts[doc]["status"] == "skipped" and pd_.exists() and po.exists()
+
+
+def test_cull_collapse_ignores_stale_hash(menv):
+    tmp, roots, cfg, con, add = menv
+    d = b"meme" * 100
+    s, _ = add("T1", "WA\\a.jpg", d)
+    stale, _ = add("REF", "x\\a.jpg", d)
+    nul, _ = add("REF", "y\\a.jpg", d, hashed=False)
+    con.execute("UPDATE files SET hashed_mtime_ns=hashed_mtime_ns-1 WHERE id=?", (stale,))
+    con.execute("UPDATE files SET full_hash=? WHERE id=?", (blake3.blake3(d).hexdigest(), nul))  # hash, no mtime
+    con.commit()
+    assert set(collapse(cfg, con, [s])["rows"]) == {s}
+    # a selected file whose hash is stale is itself kept in the plan but pulls in no copies
+    assert set(collapse(cfg, con, [stale])["rows"]) == {stale}
+
+
+def test_cull_apply_rechecks_against_plan_content(menv):
+    """A file rescanned after the plan (catalogue updated, hash cleared) is not culled: the content must still
+    be what the plan recorded (full hash, or id/size/mtime for a file that had no hash)."""
+    tmp, roots, cfg, con, add = menv
+    a, pa = add("T1", "x\\a.jpg", b"aaaa" * 10)               # hashed: group = full hash
+    b, pb = add("T1", "x\\b.jpg", b"bbbb" * 10, hashed=False)  # unhashed: group = id:size:mtime
+    pid = make_cull_plan(cfg, con, [a, b])
+    for p, fid, data in ((pa, a, b"AAAA" * 10), (pb, b, b"BBBB" * 11)):
+        p.write_bytes(data)
+        os.utime(p, ns=(p.stat().st_atime_ns, p.stat().st_mtime_ns + 5 * 10**9))
+        st = p.stat()
+        # what a rescan does: new size/mtime, hash cleared
+        con.execute("UPDATE files SET size=?, mtime_ns=?, full_hash=NULL, hashed_mtime_ns=NULL WHERE id=?",
+                    (st.st_size, st.st_mtime_ns, fid))
+    con.commit()
+    apply_plan(cfg, con, pid)
+    acts = {r["file_id"]: r for r in con.execute("SELECT * FROM actions WHERE plan_id=?", (pid,))}
+    assert acts[a]["status"] == "skipped" and "not the content" in acts[a]["message"]
+    assert acts[b]["status"] == "skipped" and "changed since the plan" in acts[b]["message"]
+    assert pa.exists() and pb.exists()
+
+
+def test_cull_plan_refused_when_totals_differ(menv):
+    tmp, roots, cfg, con, add = menv
+    d = b"junk" * 100
+    s, _ = add("T1", "WA\\a.jpg", d)
+    add("REF", "x\\a.jpg", d)
+    pv = preview(cfg, con, [s])
+    assert pv["files"] == 2
+    with pytest.raises(PlanError):
+        make_cull_plan(cfg, con, [s], expect_files=1, expect_bytes=len(d))
+    assert con.execute("SELECT COUNT(*) FROM plans").fetchone()[0] == 0
+    pid = make_cull_plan(cfg, con, [s], expect_files=pv["files"], expect_bytes=pv["bytes"])
+    assert len(_roles(con, pid)) == 2
+
+
+def test_old_plan_with_disabled_location_rows(menv, monkeypatch):
+    """A plan made before Phase M (keeper on the now-disabled NAS) still renders, reports, and applies safely."""
+    from cottage import adjust
+    from cottage.report import folder_stats, write_report
+    from cottage.web import data
+    tmp, roots, cfg, con, add = menv
+    d = b"nas" * 100
+    o, _ = add("OFF", "PicsnVids\\a.jpg", d)
+    t, pt = add("T1", "x\\a.jpg", d)
+    h = blake3.blake3(d).hexdigest()
+    con.execute("INSERT INTO plans(id, created, scope_json, status) VALUES ('20200101-000000', 1, '{}', 'draft')")
+    con.executemany("INSERT INTO plan_items(plan_id, group_hash, file_id, role, reason) VALUES (?,?,?,?,?)",
+                    [("20200101-000000", h, o, "keep", "old"), ("20200101-000000", h, t, "dup", "old")])
+    con.commit()
+    pid = "20200101-000000"
+    folder_stats(cfg, con, pid)
+    write_report(cfg, con, pid)
+    data.clear_caches()
+    pd_ = data.get_plan_data(cfg, con, pid)
+    pd_.folders(cfg, con)
+    with pytest.raises(PlanError):
+        adjust.keep_file(cfg, con, pid, o)
+    apply_plan(cfg, con, pid)
+    a = con.execute("SELECT status, message FROM actions WHERE file_id=?", (t,)).fetchone()
+    assert a["status"] == "skipped" and "disabled" in a["message"] and pt.exists()
+
+
+def test_ui_state_writer_waits_for_job_writer(menv):
+    """The Triage page writer and the job worker share the catalogue: a long job transaction makes the UI
+    writer wait (busy timeout), never fail or corrupt the selection."""
+    import threading
+    import time as _t
+    tmp, roots, cfg, con, add = menv
+    a, _ = add("T1", "a.jpg", b"a" * 10)
+    ui = tri.UiState(cfg.db_path)
+    try:
+        job = connect(cfg.db_path)
+        job.execute("BEGIN IMMEDIATE")
+        job.execute("UPDATE files SET size=size WHERE id=?", (a,))
+        t = threading.Thread(target=ui.select, args=([a],))
+        t.start()
+        _t.sleep(0.5)
+        assert t.is_alive()  # waiting for the lock, not failed
+        job.commit()
+        t.join(10)
+        assert not t.is_alive()
+        assert con.execute("SELECT COUNT(*) FROM triage_selection WHERE file_id=?", (a,)).fetchone()[0] == 1
+        job.close()
+    finally:
+        ui.close()

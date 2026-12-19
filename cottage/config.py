@@ -165,8 +165,9 @@ class Config:
         if loc is None:
             return ABSENT
         r = relpath.lower()
+        in_master = self.in_media_master(location, relpath)
         if self.media_kinds and kind in self.media_kinds:
-            if self.in_media_master(location, relpath):
+            if in_master:
                 return MEDIA_MASTER
             if loc.role == "protected":
                 return "protected"
@@ -174,6 +175,10 @@ class Config:
                 if r == p or r.startswith(p + "\\"):
                     return "protected"
             return "target"
+        if in_master:
+            # Anything else inside the master folder (sidecars, unlisted extensions such as .jfif, kind None)
+            # stays protected, as it was under the old protected_paths entry the master replaced.
+            return "protected"
         if loc.role == "target" and loc.protected_paths:
             for p in loc.protected_paths:
                 if r == p or r.startswith(p + "\\"):

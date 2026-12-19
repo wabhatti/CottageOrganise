@@ -25,6 +25,7 @@ from .. import thumbs
 from ..apply import PlanError, purge_eligibility
 from ..config import Config
 from ..cull import preview as cull_preview
+from ..cull import selection_sig
 from ..db import plan_kind
 from ..jobs import JobRunner, read_log
 from ..triage import TRIAGE_KINDS, UiState
@@ -509,6 +510,11 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
                 ids = data.triage_ids(cfg, con, tri_filters(f))
             finally:
                 con.close()
+            # the owner confirmed a count; if the list changed since the page was drawn, select nothing
+            exp = one(f, "expect")
+            if not exp.isdigit() or int(exp) != len(ids):
+                raise HTTPException(409, f"the filter now matches {len(ids):,} files, not the {exp or '?'} shown; "
+                                         "reload the page and try again")
             await asyncio.to_thread(ui.select if op == "add_filter" else ui.unselect, ids)
         elif op == "clear":
             await asyncio.to_thread(ui.clear)
@@ -530,7 +536,8 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
         try:
             ids = data.selection_ids(con)
             pv = cull_preview(cfg, con, ids) if ids else None
-            return render(request, "triage_confirm.html", nav="triage", pv=pv, n_sel=len(ids))
+            return render(request, "triage_confirm.html", nav="triage", pv=pv, n_sel=len(ids),
+                          sig=selection_sig(ids))
         finally:
             con.close()
 
@@ -544,7 +551,15 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             con.close()
         if not ids:
             raise HTTPException(400, "nothing selected")
-        return to_job(submit("cull_plan", {"file_ids": ids, "name": one(f, "name")[:100]}))
+        # the plan is made only from the selection the confirm page showed, with the totals it showed
+        if not hmac.compare_digest(one(f, "sig").encode(), selection_sig(ids).encode()):
+            raise HTTPException(409, "the selection changed after the confirm page was shown; review it again")
+        try:
+            expect_files, expect_bytes = int(one(f, "expect_files")), int(one(f, "expect_bytes"))
+        except ValueError:
+            raise HTTPException(400, "expected totals missing; reload the confirm page") from None
+        return to_job(submit("cull_plan", {"file_ids": ids, "name": one(f, "name")[:100],
+                                           "expect_files": expect_files, "expect_bytes": expect_bytes}))
 
     # ------------------------------------------------------------ thumbnails
     def _send(kind_res):

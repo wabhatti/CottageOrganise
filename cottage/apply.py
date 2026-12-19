@@ -355,8 +355,23 @@ def _cull_one(cfg: Config, it, src: str, dst: str, dry_run: bool, hash_src) -> t
     catalogued (size + mtime, and the catalogue hash if one is recorded), and that its hash is recorded."""
     role = cfg.role_of(it["location"], it["relpath"], it["kind"])
     known = _valid_hash(it)
+    if not cfg.is_media(it["kind"]):
+        return "skipped", f"kind {it['kind']!r}: only photos/videos can be culled", None
     if role not in CULL_ROLES:
         return "skipped", f"location role is {role}: only target or media-master files can be culled", None
+    # The plan's group: the content the owner saw (full hash) or, for a file that had no valid hash, its
+    # id/size/mtime when the plan was made. A file changed since then (even if rescanned) is not culled.
+    g = it["group_hash"] or ""
+    want = None
+    if g.startswith("id:"):
+        if g != f"id:{it['id']}:{it['size']}:{it['mtime_ns']}":
+            return "skipped", "file changed since the plan was made (select it again)", None
+    elif g:
+        want = g
+        if known is not None and known != want:
+            return "skipped", "file changed since the plan was made (catalogue hash differs)", None
+    else:
+        return "skipped", "plan item has no group", None
     if _in_quarantine_tree(src):
         return "skipped", "source is inside a quarantine folder", None
     sst = _stat(src)
@@ -368,7 +383,7 @@ def _cull_one(cfg: Config, it, src: str, dst: str, dry_run: bool, hash_src) -> t
         if (stat_mod.S_ISREG(dst_st.st_mode) and dst_st.st_size == it["size"]
                 and dst_st.st_mtime_ns == it["mtime_ns"]):
             h = _full_hash(dst)
-            if known is None or h == known:
+            if (known is None or h == known) and (want is None or h == want):
                 if dry_run:
                     return "skipped", "already in quarantine from an interrupted run (apply will record it)", h
                 return "moved", "found in quarantine: an earlier run stopped before recording it", h
@@ -380,6 +395,8 @@ def _cull_one(cfg: Config, it, src: str, dst: str, dry_run: bool, hash_src) -> t
     h = hash_src(sst)
     if known is not None and h != known:
         return "skipped", "source hash differs from the catalogue (modified since hashing)", None
+    if want is not None and h != want:
+        return "skipped", "source hash differs from the plan (not the content that was selected)", None
     if os.path.exists(long_path(dst)):
         return "skipped", "destination exists", h
     if _sig(_stat(src)) != _sig(sst):
@@ -715,6 +732,8 @@ def _purge_cull_one(cfg: Config, con: sqlite3.Connection, a, plan_id: str) -> tu
     dst = a["dst"]
     if a["location"] not in cfg.locations:
         return "moved", "not purged: location is disabled or unknown in the config"
+    if not cfg.is_media(a["kind"]):
+        return "moved", "not purged: only photos/videos can be deleted by a cull plan"
     if cfg.role_of(a["location"], a["relpath"], a["kind"]) not in CULL_ROLES:
         return "moved", "not purged: file is not from a target or media-master location"
     if not a["full_hash"]:

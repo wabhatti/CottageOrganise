@@ -90,8 +90,14 @@ def _ts(ns: int) -> str:
         return ""
 
 
+def _loc(cfg: Config, loc: str):
+    """Location for display: disabled locations too (rows of old plans); unknown ones get a stand-in."""
+    from .config import Location
+    return getattr(cfg, "all_locations", {}).get(loc) or cfg.locations.get(loc) or Location(loc, f"<{loc}>", "reference")
+
+
 def _fdir(cfg: Config, loc: str, d: str) -> str:
-    return cfg.locations[loc].full_path(d) if d else cfg.locations[loc].root
+    return _loc(cfg, loc).full_path(d) if d else _loc(cfg, loc).root
 
 
 def folder_stats(cfg: Config, con: sqlite3.Connection, plan_id: str) -> tuple[list[dict], list[dict], list[dict]]:
@@ -160,10 +166,10 @@ def write_report(cfg: Config, con: sqlite3.Connection, plan_id: str) -> str:
     out.mkdir(parents=True, exist_ok=True)
 
     def full(loc: str, rel: str) -> str:
-        return cfg.locations[loc].full_path(rel)
+        return _loc(cfg, loc).full_path(rel)
 
     def fdir(loc: str, d: str) -> str:
-        return cfg.locations[loc].full_path(d) if d else cfg.locations[loc].root
+        return _fdir(cfg, loc, d)
 
     # ---- CSV (streamed) ----
     with open(out / "duplicates.csv", "w", newline="", encoding="utf-8-sig") as fh:
@@ -200,7 +206,7 @@ def write_report(cfg: Config, con: sqlite3.Connection, plan_id: str) -> str:
         "WHERE p.plan_id=? AND p.role='bundle_skip' GROUP BY f.location, "
         "CASE WHEN instr(f.relpath, '\\')>0 THEN rtrim(f.relpath, replace(f.relpath, '\\', '')) ELSE '' END "
         "ORDER BY b DESC LIMIT 200", (plan_id,))]
-    by_loc = [{"name": r["location"], "root": cfg.locations[r["location"]].root, "files": r["n"],
+    by_loc = [{"name": r["location"], "root": _loc(cfg, r["location"]).root, "files": r["n"],
                "gb": f"{r['b'] / 1e9:.2f}"} for r in con.execute(
         "SELECT f.location, COUNT(*) n, SUM(f.size) b FROM plan_items p JOIN files f ON f.id=p.file_id "
         "WHERE p.plan_id=? AND p.role='dup' GROUP BY f.location ORDER BY b DESC", (plan_id,))]
