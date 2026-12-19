@@ -1,0 +1,54 @@
+*{box-sizing:border-box}
+body{font:14px/1.45 "Segoe UI",Arial,sans-serif;margin:0;color:#222;background:#fafbfc}
+header.top{display:flex;gap:28px;align-items:center;background:#1f2d3d;color:#fff;padding:10px 24px}
+.brand{font-size:16px}header nav a{color:#c9d4e0;text-decoration:none;margin-right:18px;padding:4px 0}
+header nav a.on,header nav a:hover{color:#fff;border-bottom:2px solid #5aa9ff}
+main{padding:16px 24px;max-width:1500px;margin:0 auto}
+footer{padding:12px 24px;color:#777;border-top:1px solid #e3e6ea;font-size:12px}
+h1{margin:6px 0}h2{margin:26px 0 6px;border-bottom:2px solid #e3e6ea;padding-bottom:3px}
+table{border-collapse:collapse;margin:8px 0;background:#fff}th,td{border:1px solid #dfe3e8;padding:4px 9px;text-align:left;vertical-align:top}
+th{background:#f1f4f7}td.n,th.n{text-align:right;white-space:nowrap}
+code,.p{font:12px Consolas,monospace;word-break:break-all}
+.muted{color:#777}.cards{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0}
+.card{background:#eef2f6;border-radius:8px;padding:10px 16px}.card b{display:block;font-size:21px}
+.two{display:flex;gap:30px;flex-wrap:wrap}
+.filters{display:flex;gap:12px;flex-wrap:wrap;align-items:end;background:#fff;border:1px solid #dfe3e8;border-radius:8px;padding:10px;margin:12px 0}
+.filters label{display:flex;flex-direction:column;font-size:12px;color:#555}
+.pager{margin:10px 0}.pager a,.pager b{display:inline-block;padding:2px 7px;margin:0 2px}.pager b{background:#1f2d3d;color:#fff;border-radius:4px}
+.group{background:#fff;border:1px solid #dfe3e8;border-radius:8px;margin:12px 0;padding:8px 10px}
+.gh{font-weight:600;margin-bottom:6px}
+.row,.grid{display:flex;gap:12px;flex-wrap:wrap}
+figure.c{margin:0;width:220px;border:3px solid #d0d5db;border-radius:8px;padding:8px;background:#fff}
+figure.c.keep{border-color:#1a7f37}figure.c.dup{border-color:#d9534f}
+figure.c.bundle_skip{border-color:#b0b5bb}figure.c.protected_dup,figure.c.reference_dup{border-color:#3b82f6}
+.th{display:block;width:200px;height:200px;object-fit:contain;background:#eceff3;cursor:zoom-in;border-radius:4px}
+figcaption{margin-top:6px;font-size:12px}.loc{font-weight:600;margin-left:4px}.meta{color:#555;margin:2px 0}
+.keepc{color:#1a7f37}
+.badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;color:#fff;background:#888}
+.badge.keep{background:#1a7f37}.badge.dup{background:#d9534f}.badge.grey{background:#8a8f95}.badge.blue{background:#3b82f6}
+.badge.reference{background:#3b82f6}.badge.target{background:#d98a00}.badge.protected{background:#8a5cd6}
+button{font:inherit;font-size:12px;padding:2px 8px;cursor:pointer}
+.lb{position:fixed;inset:0;background:rgba(0,0,0,.8);z-index:10;overflow:auto}
+.lbin{background:#fff;max-width:1100px;margin:30px auto;padding:14px;border-radius:8px}
+.lbin img{max-width:100%;max-height:75vh;display:block;margin:10px auto;background:#eceff3}
+#lbmeta{display:grid;grid-template-columns:130px 1fr;gap:3px 10px;font-size:13px;word-break:break-all}
+#lbmeta dt{color:#777}#lbmeta dd{margin:0}
+/* Phase B controls */
+.busy{background:#fff4d6;border-bottom:1px solid #e8c766;padding:6px 24px;font-size:13px}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+form.inline{display:inline}
+button.danger{background:#b42318;color:#fff;border:1px solid #8f1c13;border-radius:4px}
+button.danger:disabled{background:#d9a29d;border-color:#d9a29d}
+button:disabled{cursor:not-allowed}
+.gh button{margin-left:10px}
+figcaption button{margin:3px 3px 0 0}
+.pick{font-size:12px;margin-right:4px}
+dialog{border:1px solid #c5ccd3;border-radius:8px;max-width:560px;padding:14px 18px}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.forms{display:flex;gap:16px;flex-wrap:wrap}
+.box{background:#fff;border:1px solid #dfe3e8;border-radius:8px;padding:10px 14px;display:flex;flex-direction:column;gap:8px;min-width:230px}
+.box h3{margin:0}.box label{display:flex;flex-direction:column;font-size:12px;color:#555}
+pre.log{background:#111a24;color:#d6e2ee;padding:10px;max-height:60vh;overflow:auto;font:12px Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+.st{padding:1px 7px;border-radius:10px;font-size:12px;background:#e3e6ea}
+.st.running,.st.queued{background:#ffe9a8}.st.done{background:#cdebd6}.st.failed{background:#f6c8c3}.st.cancelled{background:#e3e6ea}
+.summary{font-weight:600}

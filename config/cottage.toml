@@ -1,0 +1,110 @@
+# CottageOrganizer configuration. Roles: reference (never touched, preferred keeper),
+# target (duplicates here may be quarantined), protected (never touched, report only).
+
+[settings]
+db = "data/catalogue.db"
+threads_per_root = 4
+partial_bytes = 65536
+# Empty quarantine (purge) is allowed only this many days after a plan moved its last file to a drive
+quarantine_days = 7
+# Software / help trees (relpath globs, case-insensitive): duplicate pictures inside are reported, never moved.
+bundle_paths = ["*tnav*\\*", "*ghidra*\\*", "*petrel help*\\*", "*program files*\\*", "*projectlibre*\\*", "*x64dbg*\\*"]
+prefer_path_patterns = ["*Organised*", "*Organized*", "*\\PicsnVids\\*"]
+
+# Applied to every location: matched case-insensitively against any folder name in the path,
+# or against the whole relpath when the pattern contains a backslash.
+exclude = [
+  "$Recycle.Bin", "System Volume Information", "Recovery", "$WinREAgent", "Config.Msi",
+  "Windows", "Program Files", "Program Files (x86)", "ProgramData", "PerfLogs",
+  "AppData", "MSOCache", "Windows.old", "$SysReset", "node_modules", ".git", "__pycache__",
+  ".venv", "venv", "_CO_Quarantine", "@Recycle", "@Recently-Snapshot", ".@__thumb", "@eaDir",
+  ".qsync", ".qsyncclient", "@Qsync", ".streams",
+]
+exclude_files = ["desktop.ini", "thumbs.db", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "*.tmp", "~$*"]
+
+# ---------- WR-WK-002 (this PC): reference ----------
+[[location]]
+name = "002-C"
+root = "C:\\"
+role = "reference"
+exclude = ["Python313", "inetpub", "temp", "ecl"]
+
+[[location]]
+name = "002-D"
+root = "D:\\"
+role = "reference"
+exclude = ["Apps\\CottageOrganizer"]
+
+[[location]]
+name = "002-E"
+root = "E:\\"
+role = "reference"
+
+[[location]]
+name = "002-F"
+root = "F:\\"
+role = "reference"
+
+[[location]]
+name = "002-G"
+root = "G:\\"
+role = "reference"
+
+[[location]]
+name = "002-R"
+root = "R:\\"
+role = "reference"
+
+# ---------- QNAP NAS: reference, master for photos & videos ----------
+[[location]]
+name = "NAS-Multimedia"
+root = "\\\\qnwb198\\Multimedia"
+role = "reference"
+media_reference = true
+
+# ---------- WR-WK-001: targets ----------
+[[location]]
+name = "001-C"
+root = "\\\\wr-wk-001\\c$"
+role = "target"
+
+[[location]]
+name = "001-D"
+root = "\\\\wr-wk-001\\d$"
+role = "target"
+
+[[location]]
+name = "001-E"
+root = "\\\\wr-wk-001\\e$"
+role = "target"
+
+[[location]]
+name = "001-F"
+root = "\\\\wr-wk-001\\f$"
+role = "target"
+# Qsync mirror of the NAS PicsnVids: report duplicates only, never move (until Qsync is retired).
+protected_paths = ["Organised_Multimedia\\PicsnVids"]
+
+[[location]]
+name = "001-G"
+root = "\\\\wr-wk-001\\g$"
+role = "target"
+
+# ---------- file kinds by extension (lower case, with dot) ----------
+[kinds]
+image = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".webp", ".nef", ".cr2", ".cr3", ".arw", ".dng", ".orf", ".rw2", ".raf"]
+video = [".mp4", ".mov", ".m4v", ".3gp", ".3g2", ".avi", ".mpg", ".mpeg", ".mts", ".m2ts", ".wmv", ".mkv", ".flv", ".vob", ".webm"]
+audio = [".mp3", ".m4a", ".wav", ".wma", ".flac", ".aac", ".ogg", ".amr"]
+document = [".doc", ".docx", ".rtf", ".odt", ".txt", ".md"]
+spreadsheet = [".xls", ".xlsx", ".xlsm", ".xlsb", ".csv", ".ods"]
+presentation = [".ppt", ".pptx", ".pps", ".ppsx", ".odp"]
+pdf = [".pdf"]
+archive = [".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".iso"]
+code = [".py", ".ipynb", ".js", ".ts", ".cs", ".cpp", ".c", ".h", ".java", ".m", ".r", ".sql", ".ps1", ".bat", ".sh"]
+# Reservoir simulation (Eclipse-format / tNavigator). Inputs are kept; results are reported as potential savings.
+sim_input = [".data", ".inc", ".grdecl", ".sch", ".include", ".ixf", ".afi", ".ev", ".vol", ".pvo"]
+sim_result = [".unrst", ".smspec", ".unsmry", ".egrid", ".grid", ".init", ".rsm", ".prt", ".rft", ".msg", ".dbprtx", ".snp"]
+# Extension regexes for numbered restart/summary files (.X0001, .S0001, .F0001, .A0001)
+sim_result_regex = ["^\\.[xsfa]\\d{4}$"]
+# Any file below a folder with one of these names counts as sim_result
+sim_result_dirs = ["RESULTS"]

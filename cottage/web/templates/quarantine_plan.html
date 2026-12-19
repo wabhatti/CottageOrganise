@@ -1,0 +1,57 @@
+{% extends "base.html" %}{% from "_macros.html" import pager, csrf_field %}
+{% block title %}Quarantine {{ plan.id }} - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Quarantine: plan {{ plan.id }}</h1>
+<div class="muted">Status: {{ plan.status }} &middot; <a href="/plans/{{ plan.id }}">plan review</a></div>
+<table><tr><th>Drive</th><th class="n">Files</th><th class="n">Size</th><th class="n">Age (days)</th></tr>
+{% for r in summary %}<tr><td><code>{{ r.vol }}</code></td><td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ r.bytes|size }}</td><td class="n">{{ r.age_days }}</td></tr>
+{% else %}<tr><td colspan="4" class="muted">Nothing is in quarantine for this plan.</td></tr>{% endfor %}</table>
+
+{% if purge_rows %}
+<div class="controls">
+<form method="post" action="/quarantine/{{ plan.id }}/undo" class="inline">{{ csrf_field() }}
+<button type="submit" {{ 'disabled' if busy }} data-confirm="Move every quarantined file of plan {{ plan.id }} back to where it was?">Restore all (undo)</button></form>
+</div>
+<h2>Empty quarantine (permanent)</h2>
+<p class="muted">Deletes the quarantined copies for good, after re-checking that each kept copy still exists unchanged.
+Allowed {{ days }} days after the last file of that drive was moved.</p>
+<table><tr><th>Location</th><th>Drive</th><th class="n">Files</th><th class="n">Size</th><th class="n">Age (days)</th><th></th></tr>
+{% for r in purge_rows %}<tr><td>{{ r.location }}</td><td><code>{{ r.vol }}</code></td><td class="n">{{ "{:,}".format(r.files) }}</td>
+<td class="n">{{ r.bytes|size }}</td><td class="n">{{ r.age_days }}</td>
+<td>{% if not r.ready %}<button type="button" disabled>Empty quarantine&hellip;</button> <span class="muted">available on {{ r.ready_on }}</span>
+{% else %}<button type="button" class="danger" data-open="dlg-purge-{{ loop.index }}" {{ 'disabled' if busy }}>Empty quarantine&hellip;</button>
+<dialog id="dlg-purge-{{ loop.index }}"><form method="post" action="/quarantine/{{ plan.id }}/purge">{{ csrf_field() }}
+<input type="hidden" name="location" value="{{ r.location }}">
+<h3>Permanently delete quarantined files?</h3>
+<p>Drive <code>{{ r.vol }}</code> ({{ r.location }}): <b>{{ "{:,}".format(r.files) }}</b> files, <b>{{ r.bytes|size }}</b>.</p>
+<p>This cannot be undone. Files whose kept copy is missing or changed are kept.</p>
+<label>Type the plan id <code>{{ plan.id }}</code> to confirm: <input name="confirm" autocomplete="off" data-must="{{ plan.id }}"></label>
+<p><button type="submit" class="danger" disabled>Delete permanently</button> <button type="button" class="dlg-close">Cancel</button></p>
+</form></dialog>{% endif %}</td></tr>{% endfor %}</table>
+{% endif %}
+
+<h2>Browse by original folder</h2>
+<div class="crumbs"><a href="/quarantine/{{ plan.id }}">(all drives)</a>
+{% for c in crumbs %} &rsaquo; <a href="/quarantine/{{ plan.id }}?d={{ c.path|urlencode }}">{{ c.name }}</a>{% endfor %}</div>
+<form method="post" action="/quarantine/{{ plan.id }}/restore" id="restore">{{ csrf_field() }}
+{% if purge_rows %}<div class="controls"><button type="submit" {{ 'disabled' if busy }}>Restore selected</button>
+<span class="muted">tick files and/or folders (a folder restores everything in it and below)</span></div>{% endif %}
+{% if folders %}<table><tr>{% if purge_rows %}<th></th>{% endif %}<th>Subfolder</th><th class="n">Files</th><th class="n">Size</th></tr>
+{% for f in folders %}<tr>{% if purge_rows %}<td><input type="checkbox" name="folders" value="{{ f.path }}"></td>{% endif %}
+<td><a href="/quarantine/{{ plan.id }}?d={{ f.path|urlencode }}">{{ f.name }}</a></td><td class="n">{{ "{:,}".format(f.files) }}</td><td class="n">{{ f.bytes|size }}</td></tr>{% endfor %}</table>{% endif %}
+{{ pager(pg, "/quarantine/" ~ plan.id, base_qs) }}
+<div class="grid">
+{% for f in files %}
+<figure class="c dup" data-hash="{{ f.hash }}" data-path="{{ f.src }}" data-size="{{ f.size|size }}" data-role="quarantined" data-qpath="{{ f.dst }}" data-keeper="{{ f.keeper }}">
+<img loading="lazy" src="{% if f.hash %}/thumb/{{ f.hash }}?size=256{% else %}/thumb/file/{{ f.file_id }}?size=256{% endif %}" alt="" width="200" height="200" class="th">
+<figcaption>{% if purge_rows %}<label class="pick"><input type="checkbox" name="ids" value="{{ f.action_id }}"> select</label> {% endif %}<b>{{ f.name }}</b>
+<div class="meta">{{ f.size|size }}</div>
+<div class="p">original: {{ f.src }}</div>
+<div class="p">quarantine: {{ f.dst }}</div>
+{% if f.keeper %}<div class="p keepc">kept copy: {{ f.keeper }}</div>{% endif %}
+<button type="button" class="cp" data-copy="{{ f.src }}">copy path</button></figcaption></figure>
+{% else %}<p class="muted">No files directly in this folder.</p>{% endfor %}
+</div>
+</form>
+{{ pager(pg, "/quarantine/" ~ plan.id, base_qs) }}
+{% endblock %}

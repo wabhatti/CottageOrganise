@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% from "_macros.html" import csrf_field %}
+{% block title %}Job {{ job.id }} - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Job #{{ job.id }}: {{ job.kind }}</h1>
+<div class="muted">{{ job.brief }}</div>
+<p>Status: <b id="jobstatus" class="st {{ job.status }}">{{ job.status }}</b> &middot; started {{ job.started or '-' }}
+{% if job.ended %}&middot; ended {{ job.ended }}{% endif %}</p>
+<p id="jobsummary" class="summary">{{ job.summary }}</p>
+{% if job.active %}<form method="post" action="/jobs/{{ job.id }}/cancel" id="jobcancel">{{ csrf_field() }}
+<button type="submit">Cancel (stops at the next safe point)</button></form>{% endif %}
+{% if job.args.plan_id %}<p><a href="/plans/{{ job.args.plan_id }}">plan {{ job.args.plan_id }}</a> &middot;
+<a href="/quarantine/{{ job.args.plan_id }}">quarantine</a></p>{% endif %}
+<h2>Log</h2>
+<pre id="joblog" class="log" data-job="{{ job.id }}"></pre>
+{% endblock %}

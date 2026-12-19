@@ -1,0 +1,501 @@
+"""CottageOrganizer local web app. Binds to 127.0.0.1 only.
+
+Pages (GET) only read the catalogue, through read-only connections. Every change (scan, plan, adjust, apply,
+restore, Empty quarantine) is a POST that queues a job; the job worker (cottage/jobs.py) is the only writer.
+POSTs need the per-server-start CSRF token, an allowed Host and, if sent, a same-origin Origin header.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import secrets
+import threading
+import webbrowser
+from pathlib import Path
+from urllib.parse import parse_qs
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .. import thumbs
+from ..apply import PlanError, purge_eligibility
+from ..config import Config
+from ..jobs import JobRunner, read_log
+from . import data
+
+HERE = Path(__file__).resolve().parent
+PAGE = 40
+QPAGE = 100
+HOST = "127.0.0.1"
+# Host-header allow-list: stops a web page using DNS rebinding to read this viewer from the browser.
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+TEST_HOST = "testserver"  # the host FastAPI's TestClient sends; allowed only for create_app(..., testing=True)
+ROLE_OPTIONS = [("", "all"), ("dup", "dup"), ("bundle_skip", "bundle_skip"), ("skipped", "skipped (adjusted)"),
+                ("protected_dup", "protected_dup"), ("reference_dup", "reference_dup")]
+START_KINDS = ("scan", "hash", "media", "plan")
+MAX_BODY = 1 << 20
+ADJUST_WAIT = 15.0
+
+
+def _pages(page: int, total: int, per: int) -> dict:
+    n = max(1, -(-total // per))
+    page = min(max(1, page), n)
+    lo, hi = max(1, page - 3), min(n, page + 3)
+    return {"page": page, "n": n, "total": total, "nums": list(range(lo, hi + 1))}
+
+
+def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, testing: bool = False) -> FastAPI:
+    def job_finished(job: dict) -> None:
+        data.clear_caches()  # plan_items / actions / files may have changed
+        pid = (job.get("args") or {}).get("plan_id")
+        threading.Thread(target=warm, args=(cfg, [pid] if pid else None), daemon=True).start()
+
+    if runner is None:
+        runner = JobRunner(cfg, on_finish=job_finished)
+    elif runner.on_finish is None:
+        runner.on_finish = job_finished
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        yield
+        runner.stop()
+
+    app = FastAPI(title="CottageOrganizer", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS + ([TEST_HOST] if testing else []))
+    app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
+    tpl = Jinja2Templates(directory=str(HERE / "templates"))
+    tpl.env.filters.update(size=data.fmt_size, dur=data.fmt_dur)
+    csrf = secrets.token_urlsafe(32)
+    origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    tpl.env.globals.update(db_path=cfg.db_path, csrf=csrf)
+    troot = thumbs.thumbs_root(cfg)
+
+    app.state.runner = runner
+    app.state.csrf = csrf
+
+    def db():
+        return data.open_ro(cfg.db_path)
+
+    def render(request: Request, name: str, **ctx):
+        con = db()
+        try:
+            ctx.setdefault("active", data.active_jobs(con))
+        finally:
+            con.close()
+        ctx.setdefault("busy", bool(ctx["active"]) or runner.busy())
+        return tpl.TemplateResponse(request, name, ctx)
+
+    def plan_row(con, plan_id: str):
+        r = con.execute("SELECT id, created, scope_json, status FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if r is None:
+            raise HTTPException(404, "no such plan")
+        return {"id": r["id"], "status": r["status"], "created": data.fmt_dt(r["created"])}
+
+    # ------------------------------------------------------------ POST security
+    async def form(request: Request) -> dict[str, list[str]]:
+        """Origin + CSRF checks (Host is checked by the middleware); returns the url-encoded form."""
+        origin = request.headers.get("origin")
+        if origin is not None and origin not in origins:
+            raise HTTPException(403, "cross-origin request refused")
+        ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            raise HTTPException(413, "request too large")
+        fields: dict[str, list[str]] = {}
+        if ctype == "application/x-www-form-urlencoded":
+            fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+        elif body:
+            raise HTTPException(415, "form posts only")
+        token = request.headers.get("x-csrf-token") or (fields.get("csrf") or [""])[0]
+        if not hmac.compare_digest(token.encode(), csrf.encode()):
+            raise HTTPException(403, "missing or wrong CSRF token (reload the page)")
+        return fields
+
+    def one(f: dict, key: str, default: str = "") -> str:
+        return (f.get(key) or [default])[0].strip()
+
+    def many(f: dict, key: str) -> list[str]:
+        out = []
+        for v in f.get(key) or []:
+            out += [x.strip() for x in v.split(",") if x.strip()]
+        return out
+
+    def submit(kind: str, args: dict) -> int:
+        try:
+            return runner.submit(kind, args)
+        except PlanError as e:
+            raise HTTPException(400, str(e)) from None
+
+    def to_job(jid: int):
+        return RedirectResponse(f"/jobs/{jid}", status_code=303)
+
+    def refuse_if_busy():
+        if runner.busy():
+            raise HTTPException(409, "another job is queued or running; wait for it to finish (see /jobs)")
+
+    def check_plan_for_apply(con, plan_id: str) -> dict:
+        plan = plan_row(con, plan_id)
+        counts = data.plan_action_counts(con, plan_id)
+        if plan["status"] not in ("draft", "partial"):
+            raise HTTPException(409, f"plan status is {plan['status']}; only draft or partial plans can run")
+        if counts.get("restored"):
+            raise HTTPException(409, "this plan has restored files; build a new plan instead of re-applying it")
+        return plan
+
+    # ------------------------------------------------------------ dashboard
+    @app.get("/")
+    def dashboard(request: Request):
+        con = db()
+        try:
+            return render(request, "dashboard.html", nav="dash", locations=data.location_stats(cfg, con),
+                          plans=data.plans_list(con), quarantine=data.quarantine_summary(con),
+                          recent=data.jobs_list(con, 5))
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------ jobs
+    @app.get("/jobs")
+    def jobs_page(request: Request):
+        con = db()
+        try:
+            kinds = sorted({k for k in cfg._ext_kind.values()} | {"sim_result", "other"})
+            return render(request, "jobs.html", nav="jobs", jobs=data.jobs_list(con, 50),
+                          locations=list(cfg.locations.values()), kinds=kinds)
+        finally:
+            con.close()
+
+    @app.get("/jobs/{job_id}")
+    def job_page(request: Request, job_id: int):
+        con = db()
+        try:
+            job = data.job_get(con, job_id)
+        finally:
+            con.close()
+        if job is None:
+            raise HTTPException(404, "no such job")
+        return render(request, "job.html", nav="jobs", job=job)
+
+    @app.get("/jobs/{job_id}/log")
+    def job_log(job_id: int, since: int = 0):
+        con = db()
+        try:
+            job = data.job_get(con, job_id)
+        finally:
+            con.close()
+        if job is None:
+            raise HTTPException(404, "no such job")
+        text, off = read_log(cfg, job_id, max(0, since))
+        return JSONResponse({"text": text, "offset": off, "status": job["status"], "summary": job["summary"],
+                             "active": job["active"]}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/jobs/start")
+    async def job_start(request: Request):
+        f = await form(request)
+        kind = one(f, "kind")
+        if kind not in START_KINDS:
+            raise HTTPException(400, "kind must be scan, hash, media or plan")
+        args: dict = {}
+        if kind in ("scan", "hash", "media"):
+            args["locations"] = many(f, "locations")
+        if kind in ("hash", "plan"):
+            args["kinds"] = many(f, "kinds")
+        if kind == "plan":
+            args["name"] = one(f, "name")[:100]
+        return to_job(submit(kind, args))
+
+    @app.post("/jobs/{job_id}/cancel")
+    async def job_cancel(request: Request, job_id: int):
+        await form(request)
+        runner.cancel(job_id)
+        return to_job(job_id)
+
+    # ------------------------------------------------------------ plan review
+    @app.get("/plans")
+    def plans_index(request: Request):
+        con = db()
+        try:
+            return render(request, "plans.html", nav="plans", plans=data.plans_list(con))
+        finally:
+            con.close()
+
+    @app.get("/plans/{plan_id}")
+    def plan_page(request: Request, plan_id: str, page: int = 1, loc: str = "", kind: str = "", q: str = "",
+                  min_mb: float = 0.0, role: str = "", sort: str = "reclaim"):
+        con = db()
+        try:
+            plan = plan_row(con, plan_id)
+            pd = data.get_plan_data(cfg, con, plan_id)
+            if sort not in ("reclaim", "size", "path"):
+                sort = "reclaim"
+            groups = pd.filtered(loc, kind, q, min_mb, role, sort)
+            pg = _pages(max(1, page), len(groups), PAGE)
+            chunk = groups[(pg["page"] - 1) * PAGE: pg["page"] * PAGE]
+            ids = [i["file_id"] for g in chunk for i in g["members"]]
+            media, moved = data.item_extras(con, plan_id, ids)
+            cnt = pd.cnt
+            totals = {"groups": pd.n_groups, "dup_files": cnt.get("dup", [0, 0])[0],
+                      "dup_bytes": cnt.get("dup", [0, 0])[1], "ref_dup": cnt.get("reference_dup", [0, 0])[0],
+                      "prot_dup": cnt.get("protected_dup", [0, 0])[0],
+                      "bundle_n": cnt.get("bundle_skip", [0, 0])[0], "bundle_bytes": cnt.get("bundle_skip", [0, 0])[1],
+                      "skipped_n": cnt.get("skipped", [0, 0])[0], "skipped_bytes": cnt.get("skipped", [0, 0])[1]}
+            by_loc = [{"name": k, "root": cfg.locations[k].root if k in cfg.locations else "", "files": v[0],
+                       "bytes": v[1]} for k, v in sorted(pd.by_loc.items(), key=lambda kv: -kv[1][1])]
+            by_kind = [{"name": k, "files": v[0], "bytes": v[1]}
+                       for k, v in sorted(pd.by_kind.items(), key=lambda kv: -kv[1][1])]
+            qs = {"loc": loc, "kind": kind, "q": q, "min_mb": min_mb or "", "role": role, "sort": sort}
+            acts = data.plan_action_counts(con, plan_id)
+            editable = plan["status"] == "draft" and not acts
+            runnable = plan["status"] in ("draft", "partial") and not acts.get("restored")
+            base_qs = "&".join(f"{k}={_q(v)}" for k, v in qs.items() if v != "")
+            here = f"/plans/{plan_id}" + (f"?{base_qs}&page={pg['page']}" if base_qs else f"?page={pg['page']}")
+            return render(request, "plan.html", nav="plans", plan=plan, totals=totals, by_loc=by_loc,
+                          by_kind=by_kind, groups=chunk, media=media, moved=moved, pg=pg, f=qs,
+                          locations=pd.locations, kinds=pd.kinds, role_options=ROLE_OPTIONS,
+                          base_qs=base_qs, editable=editable, runnable=runnable, acts=acts, here=here,
+                          overrides=data.plan_overrides(con, plan_id))
+        finally:
+            con.close()
+
+    @app.get("/plans/{plan_id}/folders")
+    def plan_folders(request: Request, plan_id: str):
+        con = db()
+        try:
+            plan = plan_row(con, plan_id)
+            pd = data.get_plan_data(cfg, con, plan_id)
+            top, _sim, overlap = pd.folders(cfg, con)
+            editable = plan["status"] == "draft" and not data.plan_action_counts(con, plan_id)
+            return render(request, "folders.html", nav="plans", plan=plan, top=top, overlap=overlap,
+                          editable=editable, here=f"/plans/{plan_id}/folders")
+        finally:
+            con.close()
+
+    @app.post("/plans/{plan_id}/adjust")
+    async def plan_adjust(request: Request, plan_id: str):
+        f = await form(request)
+        op = one(f, "op")
+        args: dict = {"plan_id": plan_id, "op": op}
+        if op == "skip_group":
+            args["group_hash"] = one(f, "group_hash")
+            if not thumbs.HASH_RE.match(args["group_hash"]):
+                raise HTTPException(400, "bad group hash")
+        elif op == "skip_folder":
+            args["location"], args["folder"] = one(f, "location"), one(f, "folder")
+            if args["location"] not in cfg.locations:
+                raise HTTPException(400, "unknown location")
+        elif op in ("keep_file", "remove"):
+            key = "file_id" if op == "keep_file" else "override_id"
+            try:
+                args[key] = int(one(f, key))
+            except ValueError:
+                raise HTTPException(400, f"{key} must be a number") from None
+        else:
+            raise HTTPException(400, "unknown adjustment")
+        con = db()
+        try:
+            plan_row(con, plan_id)
+        finally:
+            con.close()
+        back = one(f, "back")
+        if not back.startswith(f"/plans/{plan_id}") or "//" in back or "\\" in back:
+            back = f"/plans/{plan_id}"
+        jid = submit("adjust", args)
+        status = await asyncio.to_thread(runner.wait, jid, ADJUST_WAIT)  # never block the event loop
+        if status == "done":
+            return RedirectResponse(back, status_code=303)
+        if status == "failed":
+            con = db()
+            try:
+                job = data.job_get(con, jid)
+            finally:
+                con.close()
+            raise HTTPException(409, f"adjustment refused: {job['summary'] if job else ''}")
+        return to_job(jid)  # still queued behind another job
+
+    @app.post("/plans/{plan_id}/dry-run")
+    async def plan_dry_run(request: Request, plan_id: str):
+        await form(request)
+        con = db()
+        try:
+            check_plan_for_apply(con, plan_id)
+        finally:
+            con.close()
+        return to_job(submit("dry_run", {"plan_id": plan_id}))
+
+    @app.post("/plans/{plan_id}/apply")
+    async def plan_apply(request: Request, plan_id: str):
+        await form(request)
+        refuse_if_busy()
+        con = db()
+        try:
+            check_plan_for_apply(con, plan_id)
+        finally:
+            con.close()
+        return to_job(submit("apply", {"plan_id": plan_id}))
+
+    # ------------------------------------------------------------ quarantine
+    @app.get("/quarantine")
+    def quarantine_index(request: Request):
+        con = db()
+        try:
+            return render(request, "quarantine_index.html", nav="quar", rows=data.quarantine_summary(con))
+        finally:
+            con.close()
+
+    @app.get("/quarantine/{plan_id}")
+    def quarantine_plan(request: Request, plan_id: str, d: str = "", page: int = 1):
+        # `d` is only compared against paths stored in the catalogue; it is never opened on disk.
+        con = db()
+        try:
+            plan = plan_row(con, plan_id)
+            summary = data.quarantine_summary(con, plan_id)
+            lst = data.quarantine_listing(con, plan_id, d)
+            files = lst["files"]
+            pg = _pages(max(1, page), len(files), QPAGE)
+            chunk = files[(pg["page"] - 1) * QPAGE: pg["page"] * QPAGE]
+            keepers = data.keeper_paths(cfg, con, plan_id, [f["file_id"] for f in chunk])
+            for f in chunk:
+                f["keeper"] = keepers.get(f["file_id"], "")
+            purge_rows = data.quarantine_locations(cfg, con, plan_id) if plan["status"] in ("applied", "partial") else []
+            return render(request, "quarantine_plan.html", nav="quar", plan=plan, summary=summary, d=d,
+                          crumbs=data.breadcrumbs(d), folders=lst["folders"], files=chunk, pg=pg,
+                          base_qs=f"d={_q(d)}" if d else "", purge_rows=purge_rows, days=cfg.quarantine_days)
+        finally:
+            con.close()
+
+    @app.post("/quarantine/{plan_id}/restore")
+    async def quarantine_restore(request: Request, plan_id: str):
+        f = await form(request)
+        refuse_if_busy()
+        try:
+            ids = [int(x) for x in many(f, "ids")]
+        except ValueError:
+            raise HTTPException(400, "ids must be numbers") from None
+        folders = [v.strip() for v in f.get("folders") or [] if v.strip()]
+        if not ids and not folders:
+            raise HTTPException(400, "nothing selected")
+        con = db()
+        try:
+            plan_row(con, plan_id)
+        finally:
+            con.close()
+        return to_job(submit("restore", {"plan_id": plan_id, "action_ids": ids, "folders": folders}))
+
+    @app.post("/quarantine/{plan_id}/undo")
+    async def quarantine_undo(request: Request, plan_id: str):
+        await form(request)
+        refuse_if_busy()
+        con = db()
+        try:
+            plan_row(con, plan_id)
+        finally:
+            con.close()
+        return to_job(submit("undo", {"plan_id": plan_id}))
+
+    @app.post("/quarantine/{plan_id}/purge")
+    async def quarantine_purge(request: Request, plan_id: str):
+        f = await form(request)
+        refuse_if_busy()
+        location = one(f, "location") or None
+        confirm = one(f, "confirm")
+        if location is not None and location not in cfg.locations:
+            raise HTTPException(400, "unknown location")
+        if not hmac.compare_digest(confirm.encode(), plan_id.encode()):
+            raise HTTPException(400, "type the plan id exactly to confirm")
+        con = db()
+        try:
+            plan = plan_row(con, plan_id)
+            if plan["status"] not in ("applied", "partial"):
+                raise HTTPException(409, f"plan status is {plan['status']}")
+            el = purge_eligibility(cfg, con, plan_id, location)
+        finally:
+            con.close()
+        if not el["files"]:
+            raise HTTPException(409, "nothing in quarantine for this selection")
+        if not el["ready"]:
+            raise HTTPException(409, f"Empty quarantine is available on {data.fmt_dt(el['ready_at'])}")
+        return to_job(submit("purge", {"plan_id": plan_id, "location": location, "confirm": confirm}))
+
+    # ------------------------------------------------------------ thumbnails
+    def _send(kind_res):
+        what, val = kind_res
+        if what == "file":
+            return FileResponse(val, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+        return Response(thumbs.placeholder_svg(val), media_type="image/svg+xml",
+                        headers={"Cache-Control": "max-age=300"})
+
+    def _size(size: int) -> int:
+        if size not in thumbs.SIZES:
+            raise HTTPException(422, "size must be 256 or 1024")
+        return size
+
+    @app.get("/thumb/file/{file_id}")
+    def thumb_file(file_id: int, size: int = 256):
+        size = _size(size)
+        con = db()
+        try:
+            src = thumbs.source_for_file(cfg, con, file_id)
+            dur = thumbs.duration_for_file(con, file_id) if src else None
+        finally:
+            con.close()
+        if src is None:
+            raise HTTPException(404, "unknown file")
+        path, mtime = src
+        jpg = thumbs.file_thumb_path(troot, file_id, size, mtime)
+        return _send(thumbs.get_thumb(jpg, [path], size, dur))
+
+    @app.get("/thumb/{full_hash}")
+    def thumb_hash(full_hash: str, size: int = 256):
+        if not thumbs.HASH_RE.match(full_hash):
+            raise HTTPException(404, "bad hash")
+        size = _size(size)
+        jpg = thumbs.thumb_path(full_hash, size, troot)
+        if jpg.is_file():
+            return _send(("file", jpg))
+        con = db()
+        try:
+            sources = thumbs.sources_for_hash(cfg, con, full_hash)
+            dur = thumbs.duration_for_hash(con, full_hash) if sources else None
+        finally:
+            con.close()
+        if not sources:
+            raise HTTPException(404, "unknown content")
+        return _send(thumbs.get_thumb(jpg, sources, size, dur))
+
+    return app
+
+
+def _q(v) -> str:
+    from urllib.parse import quote
+    return quote(str(v), safe="")
+
+
+def warm(cfg: Config, plan_ids: list[str] | None = None) -> None:
+    """Pre-compute the slow read-only aggregates so the first page loads are fast."""
+    try:
+        con = data.open_ro(cfg.db_path)
+        try:
+            data.location_stats(cfg, con)
+            ids = list(plan_ids or []) + [p["id"] for p in data.plans_list(con)[:2]]
+            for pid in dict.fromkeys(ids):
+                if con.execute("SELECT 1 FROM plans WHERE id=?", (pid,)).fetchone():
+                    pd = data.get_plan_data(cfg, con, pid)
+                    pd.folders(cfg, con)
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001 - warming is best effort
+        print(f"warm-up skipped: {e}")
+
+
+def serve(cfg: Config, port: int = 8765, open_browser: bool = True) -> None:
+    import uvicorn
+    app = create_app(cfg, port)
+    url = f"http://{HOST}:{port}/"
+    print(f"CottageOrganizer at {url}   catalogue: {cfg.db_path}   Ctrl+C to stop")
+    threading.Thread(target=warm, args=(cfg,), daemon=True).start()
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host=HOST, port=port, log_level="warning")

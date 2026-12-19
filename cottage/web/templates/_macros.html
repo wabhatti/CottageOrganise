@@ -1,0 +1,18 @@
+{% macro pager(pg, path, base_qs) %}
+<div class="pager">Page {{ pg.page }} of {{ pg.n }} &middot; {{ "{:,}".format(pg.total) }} total
+{% set sep = '&' if base_qs else '' %}
+{% if pg.page > 1 %}<a href="{{ path }}?{{ base_qs }}{{ sep }}page={{ pg.page - 1 }}">&laquo; prev</a>{% endif %}
+{% if pg.nums[0] > 1 %}<a href="{{ path }}?{{ base_qs }}{{ sep }}page=1">1</a> &hellip;{% endif %}
+{% for n in pg.nums %}{% if n == pg.page %}<b>{{ n }}</b>{% else %}<a href="{{ path }}?{{ base_qs }}{{ sep }}page={{ n }}">{{ n }}</a>{% endif %}{% endfor %}
+{% if pg.nums[-1] < pg.n %}&hellip; <a href="{{ path }}?{{ base_qs }}{{ sep }}page={{ pg.n }}">{{ pg.n }}</a>{% endif %}
+{% if pg.page < pg.n %}<a href="{{ path }}?{{ base_qs }}{{ sep }}page={{ pg.page + 1 }}">next &raquo;</a>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro job_table(jobs) %}
+<table><tr><th>Job</th><th>Kind</th><th>Options</th><th>Status</th><th>Started</th><th class="n">Took</th><th>Result</th></tr>
+{% for j in jobs %}<tr><td><a href="/jobs/{{ j.id }}">#{{ j.id }}</a></td><td>{{ j.kind }}</td><td><code>{{ j.brief }}</code></td>
+<td><span class="st {{ j.status }}">{{ j.status }}</span></td><td>{{ j.started }}</td><td class="n">{{ j.duration }}</td><td>{{ j.summary }}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No jobs yet.</td></tr>{% endfor %}</table>
+{% endmacro %}
+{% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}

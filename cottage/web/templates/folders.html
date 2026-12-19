@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% from "_macros.html" import csrf_field %}{% block title %}Folders {{ plan.id }} - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Plan {{ plan.id }}: folders</h1>
+<div class="muted"><a href="/plans/{{ plan.id }}">&laquo; back to plan</a></div>
+{% if editable %}<form id="adj" method="post" action="/plans/{{ plan.id }}/adjust" hidden>{{ csrf_field() }}
+<input name="op"><input name="group_hash"><input name="location"><input name="folder"><input name="file_id"><input name="override_id">
+<input name="back" value="{{ here }}"></form>
+<p class="muted">"Skip folder" keeps every duplicate in that folder and its subfolders where it is.</p>{% endif %}
+<h2>Top {{ top|length }} target folders by reclaimable bytes</h2>
+<table><tr><th>Folder</th><th class="n">Dup files</th><th class="n">MB</th>{% if editable %}<th></th>{% endif %}</tr>
+{% for r in top %}<tr><td><code>{{ r.path }}</code></td><td class="n">{{ r.files }}</td><td class="n">{{ r.mb }}</td>
+{% if editable %}<td><button type="button" class="adj" data-op="skip_folder" data-location="{{ r.location }}" data-folder="{{ r.folder }}">Skip folder</button></td>{% endif %}</tr>{% endfor %}</table>
+<h2>Folder overlap: target folders &ge; 90% duplicate ({{ overlap|length }})</h2>
+<p class="muted">Likely whole-folder copies. Folders with &ge; 20 files or &ge; 100 MB; subfolders with the same % as a listed parent are omitted.</p>
+<table><tr><th>Folder</th><th class="n">Files</th><th class="n">Dup files</th><th class="n">Total MB</th><th class="n">Dup MB</th><th class="n">% bytes dup</th>{% if editable %}<th></th>{% endif %}</tr>
+{% for r in overlap %}<tr><td><code>{{ r.path }}</code></td><td class="n">{{ r.files }}</td><td class="n">{{ r.dupfiles }}</td><td class="n">{{ r.mb }}</td><td class="n">{{ r.dupmb }}</td><td class="n">{{ r.pct }}</td>
+{% if editable %}<td><button type="button" class="adj" data-op="skip_folder" data-location="{{ r.location }}" data-folder="{{ r.folder }}">Skip folder</button></td>{% endif %}</tr>{% endfor %}</table>
+{% endblock %}

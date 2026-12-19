@@ -1,0 +1,8 @@
+{% extends "base.html" %}{% block title %}Quarantine - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Quarantine</h1>
+<table><tr><th>Plan</th><th>Drive</th><th class="n">Files</th><th class="n">Size</th><th class="n">Age (days)</th></tr>
+{% for r in rows %}<tr><td><a href="/quarantine/{{ r.plan_id }}">{{ r.plan_id }}</a></td><td><code>{{ r.vol }}</code></td>
+<td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ r.bytes|size }}</td><td class="n">{{ r.age_days }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">Nothing is in quarantine.</td></tr>{% endfor %}</table>
+{% endblock %}

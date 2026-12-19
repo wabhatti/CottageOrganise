@@ -1,0 +1,32 @@
+{% extends "base.html" %}{% from "_macros.html" import job_table, csrf_field %}
+{% block title %}Jobs - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Jobs</h1>
+<p class="muted">One job runs at a time; new jobs wait in a queue. Scans and hashing only read files.
+No location selected = all locations.</p>
+<div class="forms">
+<form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="scan">
+<h3>Scan</h3>
+<label>Locations<select name="locations" multiple size="8">{% for l in locations %}<option value="{{ l.name }}">{{ l.name }} ({{ l.role }})</option>{% endfor %}</select></label>
+<button type="submit">Start scan</button></form>
+
+<form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="hash">
+<h3>Hash</h3>
+<label>Locations<select name="locations" multiple size="8">{% for l in locations %}<option value="{{ l.name }}">{{ l.name }} ({{ l.role }})</option>{% endfor %}</select></label>
+<label>Kinds<select name="kinds" multiple size="5">{% for k in kinds %}<option>{{ k }}</option>{% endfor %}</select></label>
+<button type="submit">Start hashing</button></form>
+
+<form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="media">
+<h3>Media dates</h3>
+<label>Locations<select name="locations" multiple size="8">{% for l in locations %}<option value="{{ l.name }}">{{ l.name }} ({{ l.role }})</option>{% endfor %}</select></label>
+<button type="submit">Read photo/video metadata</button></form>
+
+<form method="post" action="/jobs/start" class="box">{{ csrf_field() }}<input type="hidden" name="kind" value="plan">
+<h3>Build plan</h3>
+<label>Kinds<select name="kinds" multiple size="8">{% for k in kinds %}<option>{{ k }}</option>{% endfor %}</select></label>
+<label>Plan name<input name="name" maxlength="100"></label>
+<button type="submit">Build plan + report</button></form>
+</div>
+<h2>History</h2>
+{{ job_table(jobs) }}
+{% endblock %}

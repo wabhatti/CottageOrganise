@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block title %}Dashboard - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Dashboard</h1>
+<h2>Locations</h2>
+<table><tr><th>Name</th><th>Role</th><th>Root</th><th class="n">Files</th><th class="n">GB</th><th>Last scan</th><th class="n">Errors</th></tr>
+{% for l in locations %}<tr><td>{{ l.name }}</td><td><span class="badge {{ l.role }}">{{ l.role }}</span></td><td><code>{{ l.root }}</code></td>
+<td class="n">{{ "{:,}".format(l.files) }}</td><td class="n">{{ "%.1f"|format(l.bytes/1e9) }}</td><td>{{ l.scan_time }} {{ l.scan_status }}</td><td class="n">{{ "{:,}".format(l.errors) }}</td></tr>{% endfor %}</table>
+<h2>Plans</h2>
+<table><tr><th>Plan</th><th>Name</th><th>Status</th><th>Created</th><th class="n">Groups</th><th class="n">Dup files</th><th class="n">GB reclaimable</th></tr>
+{% for p in plans %}<tr><td><a href="/plans/{{ p.id }}">{{ p.id }}</a></td><td>{{ p.name }}</td><td>{{ p.status }}</td><td>{{ p.created }}</td>
+<td class="n">{{ "{:,}".format(p.groups) }}</td><td class="n">{{ "{:,}".format(p.dup_files) }}</td><td class="n">{{ "%.2f"|format(p.reclaim/1e9) }}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No plans yet.</td></tr>{% endfor %}</table>
+<h2>Quarantine</h2>
+<table><tr><th>Plan</th><th>Drive</th><th class="n">Files quarantined</th><th class="n">Size</th><th class="n">Age (days)</th></tr>
+{% for r in quarantine %}<tr><td><a href="/quarantine/{{ r.plan_id }}">{{ r.plan_id }}</a></td><td><code>{{ r.vol }}</code></td>
+<td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ r.bytes|size }}</td><td class="n">{{ r.age_days }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">Nothing is in quarantine.</td></tr>{% endfor %}</table>
+<p><a href="/quarantine">Open quarantine &raquo;</a></p>
+<h2>Jobs</h2>
+{% if active %}<p>Running: <a href="/jobs/{{ active[0].id }}">#{{ active[0].id }} {{ active[0].kind }}</a> ({{ active[0].status }}{% if active[0].duration %}, {{ active[0].duration }}{% endif %})</p>{% endif %}
+{% from "_macros.html" import job_table %}{{ job_table(recent) }}
+<p><a href="/jobs">All jobs, start a scan / hash / plan &raquo;</a></p>
+{% endblock %}

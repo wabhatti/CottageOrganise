@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}CottageOrganizer{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css">
+</head><body>
+<header class="top"><b class="brand">CottageOrganizer</b>
+<nav><a href="/" class="{{ 'on' if nav=='dash' }}">Dashboard</a>
+<a href="/plans" class="{{ 'on' if nav=='plans' }}">Plans</a>
+<a href="/quarantine" class="{{ 'on' if nav=='quar' }}">Quarantine</a>
+<a href="/jobs" class="{{ 'on' if nav=='jobs' }}">Jobs</a></nav></header>
+{% if active %}<div class="busy">Job <a href="/jobs/{{ active[0].id }}">#{{ active[0].id }} {{ active[0].kind }}</a> is {{ active[0].status }}{% if active|length > 1 %}; {{ active|length - 1 }} more queued{% endif %}. Apply, restore and Empty quarantine are disabled until it finishes.</div>{% endif %}
+<main>{% block body %}{% endblock %}</main>
+<footer>Catalogue: <code>{{ db_path }}</code> &middot; pages are <b>read-only</b>; changes run as <a href="/jobs">jobs</a> on 127.0.0.1 only</footer>
+<div id="lb" class="lb" hidden><div class="lbin"><button id="lbx" type="button">&times; close</button>
+<img id="lbimg" alt=""><dl id="lbmeta"></dl></div></div>
+<script src="/static/app.js"></script>
+</body></html>

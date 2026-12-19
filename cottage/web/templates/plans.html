@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block title %}Plans - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Plans</h1>
+<table><tr><th>Plan</th><th>Name</th><th>Status</th><th>Created</th><th class="n">Groups</th><th class="n">Dup files</th><th class="n">GB reclaimable</th><th></th></tr>
+{% for p in plans %}<tr><td><a href="/plans/{{ p.id }}">{{ p.id }}</a></td><td>{{ p.name }}</td><td>{{ p.status }}</td><td>{{ p.created }}</td>
+<td class="n">{{ "{:,}".format(p.groups) }}</td><td class="n">{{ "{:,}".format(p.dup_files) }}</td><td class="n">{{ "%.2f"|format(p.reclaim/1e9) }}</td>
+<td><a href="/plans/{{ p.id }}/folders">folders</a></td></tr>
+{% else %}<tr><td colspan="8" class="muted">No plans yet.</td></tr>{% endfor %}</table>
+{% endblock %}

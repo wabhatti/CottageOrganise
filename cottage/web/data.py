@@ -1,0 +1,361 @@
+"""Read-only data access for the viewer. No INSERT/UPDATE/DELETE anywhere in this package."""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from ..config import Config
+from ..report import folder_stats
+
+
+def open_ro(db_path: str) -> sqlite3.Connection:
+    """Read-only connection (rule 1): writes raise sqlite3.OperationalError."""
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+# ---------------------------------------------------------------- formatting
+def fmt_dt(ts) -> str:
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+def fmt_size(n) -> str:
+    n = int(n or 0)
+    if n >= 1e9:
+        return f"{n / 1e9:.2f} GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f} MB"
+    if n >= 1e3:
+        return f"{n / 1e3:.0f} KB"
+    return f"{n} B"
+
+
+def fmt_dur(s) -> str:
+    if not s:
+        return ""
+    s = int(round(float(s)))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+# ---------------------------------------------------------------- dashboard
+_loc_cache: dict = {"t": 0.0, "v": None, "gen": 0}
+_loc_lock = threading.Lock()
+LOC_TTL = 120
+
+
+def location_stats(cfg: Config, con: sqlite3.Connection) -> list[dict]:
+    with _loc_lock:
+        if _loc_cache["v"] is not None and time.time() - _loc_cache["t"] < LOC_TTL:
+            return _loc_cache["v"]
+        gen = _loc_cache["gen"]
+    out = []
+    for loc in cfg.locations.values():
+        n, b = con.execute("SELECT COUNT(*), COALESCE(SUM(size),0) FROM files WHERE location=? AND missing=0",
+                           (loc.name,)).fetchone()
+        s = con.execute("SELECT finished, status FROM scans WHERE location=? ORDER BY id DESC LIMIT 1",
+                        (loc.name,)).fetchone()
+        e = con.execute("SELECT COUNT(*) FROM errors WHERE location=?", (loc.name,)).fetchone()[0]
+        out.append({"name": loc.name, "role": loc.role, "root": loc.root, "files": n, "bytes": b,
+                    "scan_time": fmt_dt(s["finished"]) if s else "never", "scan_status": s["status"] if s else "",
+                    "errors": e})
+    with _loc_lock:
+        if _loc_cache["gen"] == gen:  # not invalidated by a finished job while we were counting
+            _loc_cache.update(t=time.time(), v=out)
+    return out
+
+
+def plans_list(con: sqlite3.Connection) -> list[dict]:
+    out = []
+    for r in con.execute("SELECT id, created, scope_json, status FROM plans ORDER BY created DESC"):
+        try:
+            sc = json.loads(r["scope_json"] or "{}")
+        except ValueError:
+            sc = {}
+        out.append({"id": r["id"], "name": sc.get("name") or "", "status": r["status"],
+                    "created": fmt_dt(r["created"]), "groups": sc.get("groups", 0),
+                    "dup_files": (sc.get("counts") or {}).get("dup", 0),
+                    "reclaim": sc.get("reclaimable_bytes", 0)})
+    return out
+
+
+def quarantine_summary(con: sqlite3.Connection, plan_id: str | None = None) -> list[dict]:
+    """Per plan x target volume: files still quarantined (status='moved')."""
+    where, args = "a.status='moved'", []
+    if plan_id:
+        where += " AND a.plan_id=?"
+        args.append(plan_id)
+    drive = ("CASE WHEN instr(a.dst, '\\_CO_Quarantine\\')>0 "
+             "THEN substr(a.dst, 1, instr(a.dst, '\\_CO_Quarantine\\')-1) ELSE substr(a.dst,1,3) END")
+    q = (f"SELECT a.plan_id, {drive} AS vol, COUNT(*) n, COALESCE(SUM(f.size),0) b, MIN(a.at) t0, MAX(a.at) t1 "
+         f"FROM actions a LEFT JOIN files f ON f.id=a.file_id WHERE {where} GROUP BY a.plan_id, vol "
+         f"ORDER BY a.plan_id DESC, vol")
+    now = time.time()
+    return [{"plan_id": r["plan_id"], "vol": r["vol"], "files": r["n"], "bytes": r["b"],
+             "age_days": int((now - r["t0"]) // 86400) if r["t0"] else 0} for r in con.execute(q, args)]
+
+
+# ---------------------------------------------------------------- plan cache (cleared when a job finishes)
+class PlanData:
+    def __init__(self, cfg: Config, con: sqlite3.Connection, plan_id: str):
+        self.plan_id = plan_id
+        rows = con.execute(
+            "SELECT p.group_hash, p.role, p.reason, p.file_id, f.location, f.relpath, f.size, f.kind, f.name, "
+            "f.mtime_ns FROM plan_items p JOIN files f ON f.id=p.file_id WHERE p.plan_id=?", (plan_id,)).fetchall()
+        groups: dict[str, dict] = {}
+        self.by_loc: dict[str, list[int]] = {}
+        self.by_kind: dict[str, list[int]] = {}
+        self.cnt: dict[str, list[int]] = {}
+        for r in rows:
+            loc = cfg.locations.get(r["location"])
+            full = loc.full_path(r["relpath"]) if loc else f"{r['location']}:{r['relpath']}"
+            rel = r["relpath"]
+            it = {"file_id": r["file_id"], "role": r["role"], "reason": r["reason"], "location": r["location"],
+                  "folder": rel.rsplit("\\", 1)[0] if "\\" in rel else "", "path": full, "size": r["size"], "kind": r["kind"], "name": r["name"], "mtime_ns": r["mtime_ns"]}
+            g = groups.get(r["group_hash"])
+            if g is None:
+                g = groups[r["group_hash"]] = {"hash": r["group_hash"], "members": [], "rec": 0, "size": r["size"],
+                                               "kind": r["kind"], "locs": set(), "roles": set(), "keeper": ""}
+            g["members"].append(it)
+            g["locs"].add(r["location"])
+            g["roles"].add(r["role"])
+            c = self.cnt.setdefault(r["role"], [0, 0])
+            c[0] += 1
+            c[1] += r["size"]
+            if r["role"] == "dup":
+                g["rec"] += r["size"]
+                for d, k in ((self.by_loc, r["location"]), (self.by_kind, r["kind"])):
+                    a = d.setdefault(k, [0, 0])
+                    a[0] += 1
+                    a[1] += r["size"]
+            if r["role"] == "keep":
+                g["keeper"] = full
+        for g in groups.values():
+            g["members"].sort(key=lambda i: (i["role"] != "keep", i["location"], i["path"].lower()))
+            g["haystack"] = "\n".join(i["path"].lower() for i in g["members"])
+            if not g["keeper"]:
+                g["keeper"] = g["members"][0]["path"]
+        self.groups = groups
+        self.n_groups = len(groups)
+        self._sorted = {
+            "reclaim": sorted(groups.values(), key=lambda g: (-g["rec"], g["hash"])),
+            "size": sorted(groups.values(), key=lambda g: (-g["size"], g["hash"])),
+            "path": sorted(groups.values(), key=lambda g: (g["keeper"].lower(), g["hash"])),
+        }
+        self.locations = sorted({i["location"] for g in groups.values() for i in g["members"]})
+        self.kinds = sorted({g["kind"] for g in groups.values()})
+        self._folders = None
+        self._folder_lock = threading.Lock()
+
+    def filtered(self, loc="", kind="", text="", min_mb=0.0, role="", sort="reclaim") -> list[dict]:
+        text = text.strip().lower()
+        out = []
+        for g in self._sorted.get(sort, self._sorted["reclaim"]):
+            if loc and loc not in g["locs"]:
+                continue
+            if kind and g["kind"] != kind:
+                continue
+            if role and role != "all" and role not in g["roles"]:
+                continue
+            if min_mb and g["size"] < min_mb * 1e6:
+                continue
+            if text and text not in g["haystack"]:
+                continue
+            out.append(g)
+        return out
+
+    def folders(self, cfg: Config, con: sqlite3.Connection):
+        with self._folder_lock:
+            if self._folders is None:
+                self._folders = folder_stats(cfg, con, self.plan_id)
+            return self._folders
+
+
+_plans: dict[str, PlanData] = {}
+_plans_lock = threading.Lock()
+
+
+def get_plan_data(cfg: Config, con: sqlite3.Connection, plan_id: str) -> PlanData:
+    with _plans_lock:
+        pd = _plans.get(plan_id)
+        if pd is None:
+            pd = _plans[plan_id] = PlanData(cfg, con, plan_id)
+        return pd
+
+
+def clear_caches() -> None:
+    """Called when a job finishes: plan_items, actions and files may have changed."""
+    with _plans_lock:
+        _plans.clear()
+    with _loc_lock:
+        _loc_cache.update(t=0.0, v=None, gen=_loc_cache["gen"] + 1)
+
+
+# ---------------------------------------------------------------- per-page lookups (never cached)
+def item_extras(con: sqlite3.Connection, plan_id: str, file_ids: list[int]) -> tuple[dict, dict]:
+    """(media rows by file_id, {file_id: quarantine dst}) for the given files."""
+    if not file_ids:
+        return {}, {}
+    ph = ",".join("?" * len(file_ids))
+    media = {r["file_id"]: dict(r) for r in con.execute(
+        f"SELECT file_id, capture_dt, date_source, width, height, duration_s FROM media WHERE file_id IN ({ph})",
+        file_ids)}
+    moved = {r["file_id"]: r["dst"] for r in con.execute(
+        f"SELECT file_id, dst FROM actions WHERE plan_id=? AND status='moved' AND file_id IN ({ph})",
+        [plan_id] + file_ids)}
+    return media, moved
+
+
+# ---------------------------------------------------------------- quarantine folder browser
+_SRC_RE = re.compile(r"^(\\\\[^\\]+\\[^\\]+|[A-Za-z]:)(.*)$")
+
+
+def split_src(src: str) -> tuple[list[str], str]:
+    """Original path -> (folder tokens incl. root token, file name)."""
+    m = _SRC_RE.match(src)
+    if m:
+        root, rest = m.group(1), m.group(2)
+    else:
+        root, rest = "", src
+    parts = [p for p in rest.split("\\") if p != ""]
+    name = parts[-1] if parts else ""
+    return ([root] if root else []) + parts[:-1], name
+
+
+def quarantine_listing(con: sqlite3.Connection, plan_id: str, folder: str) -> dict:
+    """Entries below `folder` (a string compared against DB paths only; never touches the file system)."""
+    sub: dict[str, list[int]] = {}
+    files: list[dict] = []
+    flow = folder.lower()
+    for r in con.execute(
+            "SELECT a.id, a.file_id, a.src, a.dst, a.full_hash, f.size, f.kind, f.name FROM actions a "
+            "LEFT JOIN files f ON f.id=a.file_id WHERE a.plan_id=? AND a.status='moved' ORDER BY a.src", (plan_id,)):
+        toks, name = split_src(r["src"])
+        key = "\\".join(toks)
+        low = key.lower()
+        if low == flow:
+            files.append({"action_id": r["id"], "file_id": r["file_id"], "src": r["src"], "dst": r["dst"],
+                          "hash": r["full_hash"], "size": r["size"] or 0, "kind": r["kind"] or "", "name": name})
+        elif (not flow) or low.startswith(flow + "\\"):
+            depth = len(toks_of(folder))
+            full = "\\".join(toks[:depth + 1])
+            a = sub.setdefault(full, [0, 0])
+            a[0] += 1
+            a[1] += r["size"] or 0
+    return {"folders": [{"path": k, "name": k.rsplit("\\", 1)[-1], "files": v[0], "bytes": v[1]}
+                        for k, v in sorted(sub.items(), key=lambda kv: kv[0].lower())],
+            "files": files}
+
+
+def toks_of(folder: str) -> list[str]:
+    if not folder:
+        return []
+    m = _SRC_RE.match(folder)
+    if m:
+        root, rest = m.group(1), m.group(2)
+        return [root] + [p for p in rest.split("\\") if p]
+    return [p for p in folder.split("\\") if p]
+
+
+def breadcrumbs(folder: str) -> list[dict]:
+    toks = toks_of(folder)
+    return [{"name": t, "path": "\\".join(toks[:i + 1])} for i, t in enumerate(toks)]
+
+
+def keeper_paths(cfg: Config, con: sqlite3.Connection, plan_id: str, file_ids: list[int]) -> dict[int, str]:
+    if not file_ids:
+        return {}
+    ph = ",".join("?" * len(file_ids))
+    out = {}
+    for r in con.execute(
+            "SELECT pi.file_id, k.location, k.relpath FROM plan_items pi "
+            "JOIN plan_items pk ON pk.plan_id=pi.plan_id AND pk.group_hash=pi.group_hash AND pk.role='keep' "
+            f"JOIN files k ON k.id=pk.file_id WHERE pi.plan_id=? AND pi.file_id IN ({ph})", [plan_id] + file_ids):
+        loc = cfg.locations.get(r["location"])
+        out[r["file_id"]] = loc.full_path(r["relpath"]) if loc else r["relpath"]
+    return out
+
+
+# ---------------------------------------------------------------- Phase B: jobs, adjustments, quarantine controls
+JOB_ACTIVE = ("queued", "running")
+
+
+def _has_table(con: sqlite3.Connection, name: str) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _job(r) -> dict:
+    try:
+        args = json.loads(r["args_json"] or "{}")
+    except ValueError:
+        args = {}
+    started, ended = r["started"], r["ended"]
+    dur = ""
+    if started:
+        secs = int((ended or time.time()) - started)
+        dur = f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+    brief = {k: v for k, v in args.items() if k not in ("confirm",) and v not in (None, "", [])}
+    return {"id": r["id"], "kind": r["kind"], "args": args, "brief": ", ".join(
+        f"{k}={','.join(map(str, v)) if isinstance(v, list) else v}" for k, v in brief.items())[:200],
+            "status": r["status"], "started": fmt_dt(started), "ended": fmt_dt(ended), "duration": dur,
+            "summary": r["summary"] or "", "active": r["status"] in JOB_ACTIVE}
+
+
+def jobs_list(con: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    if not _has_table(con, "jobs"):
+        return []
+    return [_job(r) for r in con.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def job_get(con: sqlite3.Connection, job_id: int) -> dict | None:
+    if not _has_table(con, "jobs"):
+        return None
+    r = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return _job(r) if r else None
+
+
+def active_jobs(con: sqlite3.Connection) -> list[dict]:
+    if not _has_table(con, "jobs"):
+        return []
+    return [_job(r) for r in con.execute("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id")]
+
+
+def plan_overrides(con: sqlite3.Connection, plan_id: str) -> list[dict]:
+    if not _has_table(con, "plan_overrides"):
+        return []
+    from ..adjust import describe
+    return [dict(r, text=describe(dict(r)), created_s=fmt_dt(r["created"])) for r in con.execute(
+        "SELECT * FROM plan_overrides WHERE plan_id=? ORDER BY id", (plan_id,))]
+
+
+def plan_action_counts(con: sqlite3.Connection, plan_id: str) -> dict[str, int]:
+    return {r[0]: r[1] for r in con.execute(
+        "SELECT status, COUNT(*) FROM actions WHERE plan_id=? GROUP BY status", (plan_id,))}
+
+
+def quarantine_locations(cfg: Config, con: sqlite3.Connection, plan_id: str) -> list[dict]:
+    """Per source location (= one drive): files still quarantined, size, and when Empty becomes available."""
+    days = cfg.quarantine_days
+    now = time.time()
+    out = []
+    for r in con.execute(
+            "SELECT f.location, COUNT(*) n, COALESCE(SUM(f.size),0) b, MIN(a.at) t0, MAX(a.at) t1, MIN(a.dst) dst "
+            "FROM actions a JOIN files f ON f.id=a.file_id WHERE a.plan_id=? AND a.status='moved' "
+            "GROUP BY f.location ORDER BY f.location", (plan_id,)):
+        ready_at = r["t1"] + days * 86400
+        dst = r["dst"] or ""
+        i = dst.lower().find("\\_co_quarantine\\")
+        out.append({"location": r["location"], "vol": dst[:i] if i >= 0 else "", "files": r["n"], "bytes": r["b"],
+                    "age_days": int((now - r["t0"]) // 86400), "ready": now >= ready_at,
+                    "ready_on": fmt_dt(ready_at)})
+    return out

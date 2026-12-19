@@ -1,0 +1,83 @@
+{% extends "base.html" %}{% from "_macros.html" import pager, csrf_field %}
+{% block title %}Plan {{ plan.id }} - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Plan {{ plan.id }}</h1>
+<div class="muted">Status: {{ plan.status }} &middot; created {{ plan.created }} &middot; <a href="/plans/{{ plan.id }}/folders">folders &amp; overlap</a> &middot; <a href="/quarantine/{{ plan.id }}">quarantine</a></div>
+<div class="cards">
+<div class="card"><b>{{ "{:,}".format(totals.groups) }}</b>duplicate groups</div>
+<div class="card"><b>{{ "{:,}".format(totals.dup_files) }}</b>dup files (to quarantine)</div>
+<div class="card"><b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>reclaimable on targets</div>
+<div class="card"><b>{{ "{:,}".format(totals.ref_dup) }}</b>reference dups (report only)</div>
+<div class="card"><b>{{ "{:,}".format(totals.prot_dup) }}</b>protected dups (report only)</div>
+<div class="card"><b>{{ "{:,}".format(totals.bundle_n) }}</b>left in app/help folders ({{ "%.2f"|format(totals.bundle_bytes/1e9) }} GB)</div>
+{% if totals.skipped_n %}<div class="card"><b>{{ "{:,}".format(totals.skipped_n) }}</b>skipped by adjustments ({{ "%.2f"|format(totals.skipped_bytes/1e9) }} GB)</div>{% endif %}
+</div>
+{% set remaining = totals.dup_files - (acts.get('moved', 0) if plan.status == 'partial' else 0) %}
+<div class="controls">
+{% if runnable %}
+<form method="post" action="/plans/{{ plan.id }}/dry-run" class="inline">{{ csrf_field() }}<button type="submit" {{ 'disabled' if busy }}>Dry run</button></form>
+<button type="button" data-open="dlg-apply" class="danger" {{ 'disabled' if busy or not remaining }}>Apply&hellip;</button>
+{% if busy %}<span class="muted">disabled while a job runs</span>{% endif %}
+<dialog id="dlg-apply"><form method="post" action="/plans/{{ plan.id }}/apply">{{ csrf_field() }}
+<h3>Apply plan {{ plan.id }}?</h3>
+<p><b>{{ "{:,}".format(remaining) }}</b> files, <b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>{% if plan.status == 'partial' %} (plan total; {{ "{:,}".format(acts.get('moved', 0)) }} already moved){% endif %}.</p>
+<p>Files are moved to _CO_Quarantine on the same drive, nothing is deleted.</p>
+<p class="muted">Each file is re-hashed just before it moves; changed files are skipped. You can restore later.</p>
+<button type="submit" class="danger">Apply</button> <button type="button" class="dlg-close">Cancel</button></form></dialog>
+{% elif plan.status in ('applied', 'partial') %}<span class="muted">This plan was applied: restore or empty it on the <a href="/quarantine/{{ plan.id }}">quarantine page</a>.</span>
+{% else %}<span class="muted">Plan status {{ plan.status }}: no actions available.</span>{% endif %}
+</div>
+{% if editable %}<form id="adj" method="post" action="/plans/{{ plan.id }}/adjust" hidden>{{ csrf_field() }}
+<input name="op"><input name="group_hash"><input name="location"><input name="folder"><input name="file_id"><input name="override_id">
+<input name="back" value="{{ here }}"></form>{% endif %}
+{% if overrides %}<h2>Adjustments ({{ overrides|length }})</h2>
+<table><tr><th>#</th><th>Adjustment</th><th>Added</th>{% if editable %}<th></th>{% endif %}</tr>
+{% for o in overrides %}<tr><td class="n">{{ o.id }}</td><td><code>{{ o.text }}</code></td><td>{{ o.created_s }}</td>
+{% if editable %}<td><button type="button" class="adj" data-op="remove" data-override_id="{{ o.id }}">remove</button></td>{% endif %}</tr>{% endfor %}</table>
+{% endif %}
+<div class="two">
+<table><tr><th>Target location</th><th class="n">Files</th><th class="n">GB</th></tr>
+{% for r in by_loc %}<tr><td>{{ r.name }}</td><td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ "%.2f"|format(r.bytes/1e9) }}</td></tr>{% endfor %}</table>
+<table><tr><th>Kind</th><th class="n">Files</th><th class="n">GB</th></tr>
+{% for r in by_kind %}<tr><td>{{ r.name }}</td><td class="n">{{ "{:,}".format(r.files) }}</td><td class="n">{{ "%.2f"|format(r.bytes/1e9) }}</td></tr>{% endfor %}</table>
+</div>
+<form method="get" class="filters">
+<label>Location <select name="loc"><option value="">all</option>{% for l in locations %}<option {{ 'selected' if f.loc==l }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Kind <select name="kind"><option value="">all</option>{% for k in kinds %}<option {{ 'selected' if f.kind==k }}>{{ k }}</option>{% endfor %}</select></label>
+<label>Folder text <input name="q" value="{{ f.q }}"></label>
+<label>Min size MB <input name="min_mb" type="number" step="any" min="0" value="{{ f.min_mb }}" style="width:5em"></label>
+<label>Role <select name="role">{% for v, t in role_options %}<option value="{{ v }}" {{ 'selected' if f.role==v }}>{{ t }}</option>{% endfor %}</select></label>
+<label>Sort <select name="sort"><option value="reclaim" {{ 'selected' if f.sort=='reclaim' }}>reclaimable desc</option><option value="size" {{ 'selected' if f.sort=='size' }}>size desc</option><option value="path" {{ 'selected' if f.sort=='path' }}>path</option></select></label>
+<button type="submit">Apply</button> <a href="/plans/{{ plan.id }}">reset</a>
+</form>
+{{ pager(pg, "/plans/" ~ plan.id, base_qs) }}
+{% for g in groups %}
+<section class="group"><div class="gh">{{ g.size|size }} each &middot; {{ g.members|length }} files &middot; {{ g.kind }} &middot; {{ g.rec|size }} reclaimable
+{% if editable and 'dup' in g.roles %}<button type="button" class="adj" data-op="skip_group" data-group_hash="{{ g.hash }}">Skip group</button>{% endif %}</div>
+<div class="row">
+{% for i in g.members %}
+{% set m = media.get(i.file_id) %}{% set q = moved.get(i.file_id) %}
+<figure class="c {{ 'keep' if i.role=='keep' else i.role }}" data-hash="{{ g.hash }}" data-path="{{ i.path }}" data-size="{{ i.size|size }}"
+ data-role="{{ i.role }}" data-reason="{{ i.reason or '' }}" data-loc="{{ i.location }}"
+ data-date="{{ (m.capture_dt ~ ' (' ~ m.date_source ~ ')') if m and m.capture_dt else '' }}"
+ data-dims="{{ (m.width ~ 'x' ~ m.height) if m and m.width else '' }}" data-dur="{{ m.duration_s|dur if m else '' }}"{% if q %} data-qpath="{{ q }}"{% endif %}>
+<img loading="lazy" src="/thumb/{{ g.hash }}?size=256" alt="" width="200" height="200" class="th">
+<figcaption>
+{% if i.role=='keep' %}<span class="badge keep">kept copy</span>
+{% elif i.role=='dup' %}{% if q %}<span class="badge dup">quarantined</span>{% else %}<span class="badge dup">to quarantine</span>{% endif %}
+{% elif i.role=='bundle_skip' %}<span class="badge grey">left in place</span>
+{% elif i.role=='skipped' %}<span class="badge grey">skipped (adjusted)</span>
+{% else %}<span class="badge blue">report only</span>{% endif %}
+<span class="loc">{{ i.location }}</span>
+<div class="p">{{ i.path }}</div>
+<div class="meta">{{ i.size|size }}{% if m and m.capture_dt %} &middot; {{ m.capture_dt }} <span class="muted">({{ m.date_source }})</span>{% endif %}{% if m and m.duration_s %} &middot; {{ m.duration_s|dur }}{% endif %}</div>
+<button type="button" class="cp" data-copy="{{ i.path }}">copy path</button>
+{% if editable %}{% if i.role != 'keep' %}<button type="button" class="adj" data-op="keep_file" data-file_id="{{ i.file_id }}">Keep this copy</button>{% endif %}
+{% if i.role == 'dup' %}<button type="button" class="adj" data-op="skip_folder" data-location="{{ i.location }}" data-folder="{{ i.folder }}"
+ data-confirm="Skip every duplicate in {{ i.location }}\{{ i.folder }} and its subfolders?">Skip folder</button>{% endif %}{% endif %}
+</figcaption></figure>
+{% endfor %}
+</div></section>
+{% else %}<p class="muted">No groups match these filters.</p>{% endfor %}
+{{ pager(pg, "/plans/" ~ plan.id, base_qs) }}
+{% endblock %}
