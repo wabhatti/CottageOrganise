@@ -11,6 +11,7 @@ import contextlib
 import hmac
 import secrets
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -27,6 +28,7 @@ from ..config import Config
 from ..cull import preview as cull_preview
 from ..cull import selection_sig
 from ..db import plan_kind
+from ..filing import ADJUST_OPS as FILE_OPS
 from ..jobs import JobRunner, read_log
 from ..triage import TRIAGE_KINDS, UiState
 from . import data
@@ -40,7 +42,8 @@ ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 TEST_HOST = "testserver"  # the host FastAPI's TestClient sends; allowed only for create_app(..., testing=True)
 ROLE_OPTIONS = [("", "all"), ("dup", "dup"), ("bundle_skip", "bundle_skip"), ("skipped", "skipped (adjusted)"),
                 ("protected_dup", "protected_dup"), ("reference_dup", "reference_dup"), ("master_dup", "master_dup"),
-                ("cull", "cull (to delete)")]
+                ("cull", "cull (to delete)"), ("file", "file (to file)"), ("dup_of_filed", "dup_of_filed"),
+                ("needs_date", "needs_date"), ("excluded", "excluded")]
 START_KINDS = ("scan", "hash", "media", "plan", "triage")
 MAX_SELECT = 200_000  # ids per selection request
 MAX_BODY = 1 << 20
@@ -259,6 +262,9 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             mv = "cull" if pkind == "cull" else "dup"
             totals = {"groups": pd.n_groups, "dup_files": cnt.get(mv, [0, 0])[0],
                       "dup_bytes": cnt.get(mv, [0, 0])[1], "master_dup": cnt.get("master_dup", [0, 0])[0],
+                      "file_n": cnt.get("file", [0, 0])[0], "file_bytes": cnt.get("file", [0, 0])[1],
+                      "dof_n": cnt.get("dup_of_filed", [0, 0])[0], "dof_bytes": cnt.get("dup_of_filed", [0, 0])[1],
+                      "needs_n": cnt.get("needs_date", [0, 0])[0], "excl_n": cnt.get("excluded", [0, 0])[0],
                       "ref_dup": cnt.get("reference_dup", [0, 0])[0],
                       "prot_dup": cnt.get("protected_dup", [0, 0])[0],
                       "bundle_n": cnt.get("bundle_skip", [0, 0])[0], "bundle_bytes": cnt.get("bundle_skip", [0, 0])[1],
@@ -267,6 +273,9 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
                        "bytes": v[1]} for k, v in sorted(pd.by_loc.items(), key=lambda kv: -kv[1][1])]
             by_kind = [{"name": k, "files": v[0], "bytes": v[1]}
                        for k, v in sorted(pd.by_kind.items(), key=lambda kv: -kv[1][1])]
+            if pkind == "file":  # apply files the 'file' items and quarantines their identical copies
+                totals["dup_files"] = totals["file_n"] + totals["dof_n"]
+                totals["dup_bytes"] = totals["file_bytes"] + totals["dof_bytes"]
             qs = {"loc": loc, "kind": kind, "q": q, "min_mb": min_mb or "", "role": role, "sort": sort}
             acts = data.plan_action_counts(con, plan_id)
             editable = plan["status"] == "draft" and not acts and pkind == "dedup"
@@ -560,6 +569,95 @@ def create_app(cfg: Config, port: int = 8765, runner: JobRunner | None = None, t
             raise HTTPException(400, "expected totals missing; reload the confirm page") from None
         return to_job(submit("cull_plan", {"file_ids": ids, "name": one(f, "name")[:100],
                                            "expect_files": expect_files, "expect_bytes": expect_bytes}))
+
+    # ------------------------------------------------------------ filing (Phase M3)
+    def fil_filters(src) -> dict:
+        get = (lambda k: one(src, k)) if isinstance(src, dict) else (lambda k: (src.get(k) or "").strip())
+        tab = get("tab") or "file"
+        if tab not in dict(data.FILING_TABS):
+            tab = "file"
+        flt = {"tab": tab, "loc": get("loc"), "q": get("q")[:200], "year": get("year")}
+        if flt["loc"] and flt["loc"] not in cfg.locations:
+            flt["loc"] = ""
+        if not (flt["year"].isdigit() and len(flt["year"]) == 4):
+            flt["year"] = ""
+        return flt
+
+    @app.get("/filing")
+    def filing_page(request: Request, plan: str = "", page: int = 1):
+        con = db()
+        try:
+            if not data.filing_ready(con):
+                raise HTTPException(503, "catalogue has no filing tables yet; restart the app")
+            plans = data.filing_plans(con)
+            cur = next((p for p in plans if p["id"] == plan), None) if plan else (plans[0] if plans else None)
+            if plan and cur is None:
+                raise HTTPException(404, "no such filing plan")
+            ctx: dict = {"plans": plans, "cur": cur, "locations": list(cfg.locations.values()),
+                         "master": cfg.media_master_root() or "", "tabs": data.FILING_TABS}
+            if cur is not None:
+                pid = cur["id"]
+                flt = fil_filters(request.query_params)
+                rows, n = data.filing_list(cfg, con, pid, flt, page)
+                pg = _pages(max(1, page), n, data.FILING_PAGE)
+                if pg["page"] != max(1, page) and n:
+                    rows, n = data.filing_list(cfg, con, pid, flt, pg["page"])
+                acts = data.plan_action_counts(con, pid)
+                base_qs = "&".join(f"{k}={_q(v)}" for k, v in ({"plan": pid} | flt).items() if v)
+                ctx.update(f=flt, rows=rows, pg=pg, base_qs=base_qs, sm=data.filing_summary(con, pid, cur["scope"]),
+                           editable=cur["status"] == "draft" and not acts, acts=acts,
+                           here=f"/filing?{base_qs}&page={pg['page']}", max_year=time.localtime().tm_year)
+            return render(request, "filing.html", nav="filing", **ctx)
+        finally:
+            con.close()
+
+    @app.post("/filing/build")
+    async def filing_build(request: Request):
+        f = await form(request)
+        return to_job(submit("file_plan", {"locations": many(f, "locations"), "name": one(f, "name")[:100]}))
+
+    @app.post("/filing/{plan_id}/adjust")
+    async def filing_adjust(request: Request, plan_id: str):
+        f = await form(request)
+        op = one(f, "op")
+        if op not in FILE_OPS:
+            raise HTTPException(400, "unknown filing adjustment")
+        con = db()
+        try:
+            plan_row(con, plan_id)
+            if plan_kind(con, plan_id) != "file":
+                raise HTTPException(400, "not a filing plan")
+        finally:
+            con.close()
+        args: dict = {"plan_id": plan_id, "op": op}
+        if op in ("set_year", "set_year_folder"):
+            y = one(f, "year")
+            if not y.isdigit():
+                raise HTTPException(400, "enter a year")
+            args["year"] = int(y)
+        if op in ("exclude_folder", "set_year_folder"):
+            args["location"], args["folder"] = one(f, "location"), one(f, "folder")
+            if args["location"] not in cfg.locations:
+                raise HTTPException(400, "unknown location")
+        else:
+            args["file_ids"] = ids_of(f)
+            if not args["file_ids"]:
+                raise HTTPException(400, "nothing selected: tick pictures first")
+        back = one(f, "back")
+        if not back.startswith("/filing?") or "//" in back or "\\" in back:
+            back = f"/filing?plan={_q(plan_id)}"
+        jid = submit("file_adjust", args)
+        status = await asyncio.to_thread(runner.wait, jid, ADJUST_WAIT)
+        if status == "done":
+            return RedirectResponse(back, status_code=303)
+        if status == "failed":
+            con = db()
+            try:
+                job = data.job_get(con, jid)
+            finally:
+                con.close()
+            raise HTTPException(409, f"adjustment refused: {job['summary'] if job else ''}")
+        return to_job(jid)
 
     # ------------------------------------------------------------ thumbnails
     def _send(kind_res):

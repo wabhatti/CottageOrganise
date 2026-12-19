@@ -87,7 +87,8 @@ def plans_list(con: sqlite3.Connection) -> list[dict]:
         kind = kinds.get(r["id"], "dedup")
         out.append({"id": r["id"], "name": sc.get("name") or "", "status": r["status"], "kind": kind,
                     "created": fmt_dt(r["created"]), "groups": sc.get("groups", 0),
-                    "dup_files": counts.get("cull" if kind == "cull" else "dup", 0),
+                    "dup_files": (counts.get("file", 0) + counts.get("dup_of_filed", 0)) if kind == "file"
+                    else counts.get("cull" if kind == "cull" else "dup", 0),
                     "reclaim": sc.get("reclaimable_bytes", 0)})
     return out
 
@@ -141,7 +142,7 @@ class PlanData:
             c = self.cnt.setdefault(r["role"], [0, 0])
             c[0] += 1
             c[1] += r["size"]
-            if r["role"] in ("dup", "cull"):
+            if r["role"] in ("dup", "cull", "file", "dup_of_filed"):
                 g["rec"] += r["size"]
                 for d, k in ((self.by_loc, r["location"]), (self.by_kind, r["kind"])):
                     a = d.setdefault(k, [0, 0])
@@ -503,3 +504,93 @@ def selection_totals(con: sqlite3.Connection) -> dict:
 def selection_ids(con: sqlite3.Connection) -> list[int]:
     return [r[0] for r in con.execute("SELECT s.file_id FROM triage_selection s CROSS JOIN files f ON f.id=s.file_id "
                                       "WHERE f.missing=0 ORDER BY s.file_id")]
+
+
+# ---------------------------------------------------------------- Phase M3: filing (read-only)
+FILING_PAGE = 60
+FILING_TABS = [("file", "To file"), ("needs", "Needs a date"), ("excluded", "Excluded"), ("filed", "Filed")]
+_FIL_TAB_SQL = {"file": "p.role='file'", "needs": "p.role='needs_date'", "excluded": "p.role='excluded'",
+                "filed": "c.status='copied'"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def filing_ready(con: sqlite3.Connection) -> bool:
+    return all(_has_table(con, t) for t in ("file_plan_items", "file_copies", "plan_kind"))
+
+
+def filing_plans(con: sqlite3.Connection) -> list[dict]:
+    out = []
+    for r in con.execute("SELECT p.id, p.created, p.status, p.scope_json FROM plans p JOIN plan_kind k "
+                         "ON k.plan_id=p.id WHERE k.kind='file' ORDER BY p.created DESC"):
+        try:
+            sc = json.loads(r["scope_json"] or "{}")
+        except ValueError:
+            sc = {}
+        out.append({"id": r["id"], "status": r["status"], "created": fmt_dt(r["created"]),
+                    "name": sc.get("name") or "", "scope": sc})
+    return out
+
+
+def filing_summary(con: sqlite3.Connection, plan_id: str, scope: dict) -> dict:
+    """Year table (to file), tab counts and totals of a filing plan."""
+    years = [{"year": r[0], "files": r[1], "bytes": r[2] or 0} for r in con.execute(
+        "SELECT fp.year, COUNT(*), SUM(fp.size) FROM file_plan_items fp JOIN plan_items p ON p.plan_id=fp.plan_id "
+        "AND p.file_id=fp.file_id WHERE fp.plan_id=? AND p.role='file' GROUP BY fp.year ORDER BY fp.year", (plan_id,))]
+    tabs = {"file": 0, "needs": 0, "excluded": 0}
+    for role, n in con.execute(
+            "SELECT p.role, COUNT(*) FROM file_plan_items fp JOIN plan_items p ON p.plan_id=fp.plan_id "
+            "AND p.file_id=fp.file_id WHERE fp.plan_id=? GROUP BY p.role", (plan_id,)):
+        tabs[{"file": "file", "needs_date": "needs", "excluded": "excluded"}.get(role, role)] = n
+    tabs["filed"] = con.execute("SELECT COUNT(*) FROM file_copies WHERE plan_id=? AND status='copied'",
+                                (plan_id,)).fetchone()[0]
+    counts = scope.get("counts") or {}
+    return {"years": years, "tabs": tabs, "file_n": counts.get("file", 0), "file_bytes": scope.get("file_bytes", 0),
+            "dup_n": counts.get("dup_of_filed", 0), "dup_bytes": scope.get("dup_bytes", 0),
+            "needs_n": tabs["needs"], "needs_bytes": scope.get("needs_date_bytes", 0), "excluded_n": tabs["excluded"],
+            "skipped": scope.get("skipped") or {}}
+
+
+def filing_list(cfg: Config, con: sqlite3.Connection, plan_id: str, flt: dict, page: int) -> tuple[list[dict], int]:
+    """(one page of group representatives, total matching)."""
+    w = ["fp.plan_id=?", _FIL_TAB_SQL.get(flt.get("tab") or "file", "p.role='file'")]
+    args: list = [plan_id]
+    if flt.get("year") and flt.get("tab") in ("file", "filed"):
+        w.append("fp.year=?")
+        args.append(int(flt["year"]))
+    if flt.get("loc"):
+        w.append("f.location=?")
+        args.append(flt["loc"])
+    if flt.get("q"):
+        w.append("instr(lower(f.relpath), ?)>0")
+        args.append(flt["q"].lower())
+    frm = ("FROM file_plan_items fp JOIN plan_items p ON p.plan_id=fp.plan_id AND p.file_id=fp.file_id "
+           "JOIN files f ON f.id=fp.file_id LEFT JOIN file_copies c ON c.plan_id=fp.plan_id AND c.file_id=fp.file_id")
+    where = " AND ".join(w)
+    n = con.execute(f"SELECT COUNT(*) {frm} WHERE {where}", args).fetchone()[0]
+    q = (f"SELECT fp.*, p.role, f.location, f.relpath, f.name, f.kind, f.missing, c.status AS cstatus, "
+         f"c.master_path, c.master_file_id, c.message AS cmessage, m.duration_s, m.width, m.height "
+         f"{frm} LEFT JOIN media m ON m.file_id=fp.file_id WHERE {where} "
+         f"ORDER BY fp.year, fp.capture_dt, f.location, f.relpath LIMIT ? OFFSET ?")
+    mloc = cfg.media_master[0] if cfg.media_master else None
+    rows = []
+    for r in con.execute(q, args + [FILING_PAGE, (max(1, page) - 1) * FILING_PAGE]):
+        loc = cfg.locations.get(r["location"])
+        g = r["group_hash"]
+        if _HEX64.match(g or ""):
+            thumb = f"/thumb/{g}"
+        elif r["master_file_id"] and r["cstatus"] == "copied":
+            thumb = f"/thumb/file/{r['master_file_id']}"
+        else:
+            thumb = f"/thumb/file/{r['file_id']}"
+        dest = ""
+        if r["dest_relpath"] and mloc in cfg.locations:
+            dest = cfg.locations[mloc].full_path(r["dest_relpath"])
+        sug = (r["capture_dt"] or "")[:4]
+        rows.append({"id": r["file_id"], "role": r["role"], "path": loc.full_path(r["relpath"]) if loc else r["relpath"],
+                     "location": r["location"], "name": r["name"], "kind": r["kind"], "size": r["size"] or 0,
+                     "date": r["capture_dt"] or "", "date_source": r["date_source"] or "", "year": r["year"],
+                     "auto_year": r["auto_year"], "year_set": bool(r["year_set"]), "suggested": sug if sug.isdigit() else "",
+                     "copies": r["copies"] or 1, "dest": dest, "filed": r["master_path"] if r["cstatus"] == "copied" else "",
+                     "copy_note": r["cmessage"] or "", "thumb": thumb, "hash": g if _HEX64.match(g or "") else "",
+                     "duration": r["duration_s"], "dims": f"{r['width']}x{r['height']}" if r["width"] else ""})
+    return rows, n

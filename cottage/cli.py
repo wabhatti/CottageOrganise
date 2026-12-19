@@ -79,6 +79,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ids", help="comma-separated file ids (default: the Triage page selection)")
     p.add_argument("--name", help="optional label stored with the plan")
 
+    p = sub.add_parser("file-plan", help="build a draft filing plan: photos/videos with no copy in the media master "
+                                         "are copied into <master>\\<year>\\ (hashes files as needed; nothing moved)")
+    p.add_argument("--location", help="comma-separated location names (default: all enabled)")
+    p.add_argument("--name", help="optional label stored with the plan")
+
+    p = sub.add_parser("file-adjust", help="adjust a draft filing plan")
+    p.add_argument("plan_id")
+    p.add_argument("op", choices=["set-year", "clear-year", "accept-suggested", "exclude", "include",
+                                  "exclude-folder", "set-year-folder"])
+    p.add_argument("--ids", help="comma-separated file ids (any copy selects its group)")
+    p.add_argument("--year", type=int)
+    p.add_argument("--location-name", dest="loc")
+    p.add_argument("--folder")
+
     sub.add_parser("status", help="catalogue summary")
 
     p = sub.add_parser("serve", help="local web app on 127.0.0.1 (runs engine jobs)")
@@ -151,6 +165,14 @@ def main(argv: list[str] | None = None) -> int:
             ids = [int(x) for x in _csv(a.ids)] if a.ids else \
                 [r[0] for r in con.execute("SELECT file_id FROM triage_selection")]
             make_cull_plan(cfg, con, ids, a.name)
+        elif a.cmd == "file-plan":
+            from .filing import make_file_plan
+            make_file_plan(cfg, con, _csv(a.location), a.name)
+        elif a.cmd == "file-adjust":
+            from .filing import adjust_plan
+            adjust_plan(cfg, con, a.plan_id, a.op.replace("-", "_"),
+                        file_ids=[int(x) for x in _csv(a.ids)] if a.ids else None, year=a.year,
+                        location=a.loc, folder=a.folder)
         elif a.cmd == "status":
             from .scan import status
             status(cfg, con)

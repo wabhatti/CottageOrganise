@@ -149,6 +149,10 @@ def apply_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, dry_run: bool
         print(f"refusing: plan {plan_id} has status {plan['status']!r} (only 'draft' or 'partial' can be applied)")
         return
     pkind = plan_kind(con, plan_id)
+    if pkind == "file":  # filing plans (Phase M3): copy into the master, verify, then quarantine the original
+        from .filing import apply_file_plan
+        apply_file_plan(cfg, con, plan_id, dry_run=dry_run, limit=limit, cancel=cancel)
+        return
     if pkind not in ("dedup", "cull"):
         raise PlanError(f"plan {plan_id} is a {pkind!r} plan; apply_plan handles dedup and cull plans only")
     cull = pkind == "cull"
@@ -437,8 +441,9 @@ def _prune_quarantine(dst: str) -> None:
 
 # ---------------------------------------------------------------------------------------------- undo / restore
 def _restore_rows(con: sqlite3.Connection, acts: list, how: str,
-                  cancel: threading.Event | None) -> tuple[int, int, int, bool]:
-    """Move quarantined files back (same checks for undo and restore). Returns (restored, skipped, failed, cancelled)."""
+                  cancel: threading.Event | None, after=None) -> tuple[int, int, int, bool]:
+    """Move quarantined files back (same checks for undo and restore). Returns (restored, skipped, failed, cancelled).
+    after(action): called once a file is back (filing plans remove the master copy they made there)."""
     restored = skipped = failed = 0
     for a in acts:
         if _cancelled(cancel):
@@ -461,6 +466,10 @@ def _restore_rows(con: sqlite3.Connection, acts: list, how: str,
                 con.commit()
                 restored += 1
                 _prune_quarantine(dst)
+                if after is not None:
+                    note = after(a)
+                    if note:
+                        print(f"  {note}")
         except Exception as e:  # noqa: BLE001
             failed += 1
             print(f"  failed: {src}: {e}")
@@ -482,9 +491,20 @@ def undo_plan(cfg: Config, con: sqlite3.Connection, plan_id: str, cancel: thread
         print(f"plan {plan_id} was never applied; nothing to undo")
         return
     acts = con.execute("SELECT * FROM actions WHERE plan_id=? AND status='moved' ORDER BY id", (plan_id,)).fetchall()
-    restored, skipped, failed, _ = _restore_rows(con, acts, "restored by undo", cancel)
+    after = _file_after(cfg, con, plan_id)
+    if after is not None:  # filing plans: identical copies first, so each master copy is free to go last
+        acts = acts[::-1]
+    restored, skipped, failed, _ = _restore_rows(con, acts, "restored by undo", cancel, after)
     left = _finish_restore(con, plan_id)
     print(f"undo {plan_id}: {restored} restored, {skipped} skipped, {failed} failed, {left} still quarantined")
+
+
+def _file_after(cfg: Config, con: sqlite3.Connection, plan_id: str):
+    """Restore hook for filing plans (None for other plans)."""
+    if plan_kind(con, plan_id) != "file":
+        return None
+    from .filing import after_restore
+    return lambda a: after_restore(cfg, con, plan_id, a)
 
 
 def _has_moved(con: sqlite3.Connection, plan_id: str) -> bool:
@@ -523,7 +543,10 @@ def restore_actions(cfg: Config, con: sqlite3.Connection, plan_id: str, action_i
     unknown = ids - {a["id"] for a in acts}
     if unknown:
         print(f"  not quarantined by this plan (ignored): {', '.join(map(str, sorted(unknown)))}")
-    restored, skipped, failed, was_cancelled = _restore_rows(con, acts, "restored (selected)", cancel)
+    after = _file_after(cfg, con, plan_id)
+    if after is not None:
+        acts = acts[::-1]
+    restored, skipped, failed, was_cancelled = _restore_rows(con, acts, "restored (selected)", cancel, after)
     left = _finish_restore(con, plan_id)
     print(f"restore {plan_id}: {restored} restored, {skipped} skipped, {failed} failed, {left} still quarantined"
           + (", cancelled" if was_cancelled else ""))
@@ -606,7 +629,8 @@ def purge_quarantine(cfg: Config, con: sqlite3.Connection, plan_id: str, locatio
     days = cfg.quarantine_days if min_age_days is None else float(min_age_days)
     if days < 0:
         raise PlanError("min_age_days must be >= 0")
-    cull = plan_kind(con, plan_id) == "cull"
+    pk = plan_kind(con, plan_id)
+    cull = pk == "cull"
     q = ("SELECT a.*, f.location, f.relpath, f.size, f.kind, f.mtime_ns AS f_mtime, pi.group_hash "
          "FROM actions a JOIN files f ON f.id=a.file_id "
          "LEFT JOIN plan_items pi ON pi.plan_id=a.plan_id AND pi.file_id=a.file_id "
@@ -653,6 +677,9 @@ def purge_quarantine(cfg: Config, con: sqlite3.Connection, plan_id: str, locatio
                     status, msg = "purged", "deleted by Empty quarantine (recorded after an interrupted run)"
                 elif cull:
                     status, msg = _purge_cull_one(cfg, con, a, plan_id)
+                elif pk == "file":
+                    from .filing import purge_file_one
+                    status, msg = purge_file_one(cfg, con, a, plan_id)
                 elif a["location"] not in cfg.locations or cfg.role_of(a["location"], a["relpath"], a["kind"]) != "target":
                     msg = "not purged: file is not from a target location"
                 elif h is None or a["full_hash"] != h:

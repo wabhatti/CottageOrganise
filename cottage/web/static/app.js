@@ -19,7 +19,7 @@
       var d = f.dataset;
       img.src = d.hash ? '/thumb/' + d.hash + '?size=1024' : t.src.replace('size=256', 'size=1024');
       var rows = [['Role', d.role], ['Location', d.loc], ['Path', d.path], ['Quarantine path', d.qpath], ['Kept copy', d.keeper],
-        ['Size', d.size], ['Captured', d.date], ['Dimensions', d.dims], ['Duration', d.dur], ['Reason', d.reason], ['Hash', d.hash]];
+        ['Filed / proposed as', d.dest], ['Size', d.size], ['Captured', d.date], ['Dimensions', d.dims], ['Duration', d.dur], ['Reason', d.reason], ['Hash', d.hash]];
       meta.innerHTML = rows.filter(function (r) { return r[1]; }).map(function (r) { return '<dt>' + esc(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join('');
       lb.hidden = false;
     }

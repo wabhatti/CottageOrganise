@@ -1,0 +1,87 @@
+{% extends "base.html" %}{% from "_macros.html" import pager, csrf_field %}
+{% block title %}Filing - CottageOrganizer{% endblock %}
+{% block body %}
+<h1>Filing photos &amp; videos into the master</h1>
+<p class="muted">Photos and videos that have <b>no copy</b> in <code>{{ master }}</code> are copied into
+<code>{{ master }}\&lt;year&gt;\</code> by the date they were taken. Each copy is hash-checked before the original
+(and any identical copies elsewhere) moves to _CO_Quarantine; nothing in the master is overwritten, renamed or deleted.
+Files without a reliable date wait on the <b>Needs a date</b> tab until you give them a year.</p>
+{% if cur %}
+<form method="get" class="filters"><label>Filing plan <select name="plan" onchange="this.form.submit()">
+{% for p in plans %}<option value="{{ p.id }}" {{ 'selected' if p.id == cur.id }}>{{ p.id }} &middot; {{ p.status }}{% if p.name %} &middot; {{ p.name }}{% endif %}</option>{% endfor %}
+</select></label><noscript><button type="submit">Show</button></noscript>
+<span class="muted">Status: <b>{{ cur.status }}</b> &middot; created {{ cur.created }} &middot;
+<a href="/plans/{{ cur.id }}">plan page (Dry run / Apply)</a> &middot; <a href="/quarantine/{{ cur.id }}">quarantine</a></span></form>
+<div class="cards">
+<div class="card"><b>{{ "{:,}".format(sm.file_n) }}</b>files to file ({{ "%.2f"|format(sm.file_bytes/1e9) }} GB)</div>
+<div class="card"><b>{{ "{:,}".format(sm.dup_n) }}</b>identical copies to quarantine ({{ "%.2f"|format(sm.dup_bytes/1e9) }} GB)</div>
+<div class="card"><b>{{ "{:,}".format(sm.needs_n) }}</b>need a date</div>
+<div class="card"><b>{{ "{:,}".format(sm.excluded_n) }}</b>excluded</div>
+{% if sm.tabs.filed %}<div class="card"><b>{{ "{:,}".format(sm.tabs.filed) }}</b>filed</div>{% endif %}
+</div>
+<div class="controls"><a class="btn go" href="/plans/{{ cur.id }}">Dry run / Apply on the plan page &raquo;</a>
+{% if not editable %}<span class="muted">This plan has started (or is not a draft): it can no longer be changed.</span>{% endif %}</div>
+<div class="two">
+<table><tr><th>Year</th><th class="n">Files</th><th class="n">GB</th></tr>
+{% for y in sm.years %}<tr><td><a href="/filing?plan={{ cur.id }}&tab=file&year={{ y.year }}">{{ y.year }}</a></td><td class="n">{{ "{:,}".format(y.files) }}</td><td class="n">{{ "%.2f"|format(y.bytes/1e9) }}</td></tr>
+{% else %}<tr><td colspan="3" class="muted">Nothing to file.</td></tr>{% endfor %}</table>
+{% if sm.skipped %}<table><tr><th>Not in this plan</th><th class="n">Files</th></tr>
+{% for k, v in sm.skipped|dictsort %}<tr><td>{{ k }}</td><td class="n">{{ "{:,}".format(v) }}</td></tr>{% endfor %}</table>{% endif %}
+</div>
+<nav class="tabs">{% for k, t in tabs %}<a href="/filing?plan={{ cur.id }}&tab={{ k }}" class="{{ 'on' if f.tab == k }}">{{ t }} <span class="muted">{{ "{:,}".format(sm.tabs.get(k, 0)) }}</span></a>{% endfor %}</nav>
+<form method="get" class="filters"><input type="hidden" name="plan" value="{{ cur.id }}"><input type="hidden" name="tab" value="{{ f.tab }}">
+<label>Location <select name="loc"><option value="">all</option>{% for l in locations %}<option {{ 'selected' if f.loc==l.name }}>{{ l.name }}</option>{% endfor %}</select></label>
+<label>Folder text <input name="q" value="{{ f.q }}"></label>
+{% if f.tab in ('file', 'filed') %}<label>Year <select name="year"><option value="">all</option>{% for y in sm.years %}<option {{ 'selected' if f.year == y.year|string }}>{{ y.year }}</option>{% endfor %}</select></label>{% endif %}
+<button type="submit">Apply</button> <a href="/filing?plan={{ cur.id }}&tab={{ f.tab }}">reset</a></form>
+{{ pager(pg, "/filing", base_qs) }}
+{% if editable %}<form method="post" action="/filing/{{ cur.id }}/adjust" id="filform">{{ csrf_field() }}<input type="hidden" name="back" value="{{ here }}">
+<div class="selbar"><span>Ticked on this page: <b id="filn">0</b></span>
+<button type="button" data-fsel="all">Tick all on page</button><button type="button" data-fsel="none">Untick all</button>
+<label>Year <input name="year" type="number" min="1970" max="{{ max_year }}" style="width:6em"></label>
+<button type="submit" name="op" value="set_year">Set year</button>
+{% if f.tab == 'needs' %}<button type="submit" name="op" value="accept_suggested" title="the year of the weak date shown (folder name or file date)">Use suggested year</button>{% endif %}
+{% if f.tab == 'file' %}<button type="submit" name="op" value="clear_year">Back to detected year</button>{% endif %}
+{% if f.tab == 'excluded' %}<button type="submit" name="op" value="include">Include again</button>
+{% else %}<button type="submit" name="op" value="exclude">Exclude (do not file)</button>{% endif %}
+</div>{% endif %}
+<div class="grid" id="filgrid">
+{% for r in rows %}
+<figure class="c fil {{ r.role }}" data-hash="{{ r.hash }}" data-path="{{ r.path }}" data-size="{{ r.size|size }}" data-role="{{ r.role }}"
+ data-loc="{{ r.location }}" data-date="{{ (r.date ~ ' (' ~ r.date_source ~ ')') if r.date else '' }}" data-dims="{{ r.dims }}"
+ data-dur="{{ r.duration|dur }}" data-dest="{{ r.filed or r.dest }}">
+<img loading="lazy" src="{{ r.thumb }}?size=256" alt="" width="200" height="200" class="th">
+<figcaption>
+{% if editable %}<label class="pick"><input type="checkbox" name="ids" value="{{ r.id }}" form="filform"> tick</label>{% endif %}
+{% if r.filed %}<span class="badge keep">filed</span>{% elif r.role == 'file' %}<span class="badge blue">{{ r.year }}{{ ' (set by you)' if r.year_set }}</span>
+{% elif r.role == 'needs_date' %}<span class="badge target">needs a date</span>{% else %}<span class="badge grey">{{ r.role }}</span>{% endif %}
+{% if r.copies > 1 %}<span class="muted">{{ r.copies }} copies</span>{% endif %}
+<div class="meta">{% if r.date %}{{ r.date }} <span class="muted">({{ r.date_source }})</span>{% else %}<span class="muted">no date</span>{% endif %}</div>
+<div class="meta">{{ r.size|size }}{% if r.dims %} &middot; {{ r.dims }}{% endif %}{% if r.duration %} &middot; {{ r.duration|dur }}{% endif %}</div>
+<div class="p">{{ r.path }}</div>
+{% if r.filed %}<div class="p keepc">&rarr; {{ r.filed }}</div>{% elif r.dest %}<div class="p keepc">&rarr; {{ r.dest }}</div>
+{% elif r.role == 'needs_date' and r.suggested %}<div class="muted">suggested year: {{ r.suggested }}</div>{% endif %}
+{% if r.copy_note %}<div class="muted">{{ r.copy_note }}</div>{% endif %}
+</figcaption></figure>
+{% else %}<p class="muted">Nothing here.</p>{% endfor %}
+</div>
+{% if editable %}</form>{% endif %}
+{{ pager(pg, "/filing", base_qs) }}
+{% if editable %}<h2>Whole folder</h2>
+<form method="post" action="/filing/{{ cur.id }}/adjust" class="filters">{{ csrf_field() }}<input type="hidden" name="back" value="{{ here }}">
+<label>Location <select name="location">{% for l in locations %}<option>{{ l.name }}</option>{% endfor %}</select></label>
+<label>Folder (relative or full path) <input name="folder" size="50"></label>
+<label>Year <input name="year" type="number" min="1970" max="{{ max_year }}" style="width:6em"></label>
+<button type="submit" name="op" value="set_year_folder">Set year for this folder</button>
+<button type="submit" name="op" value="exclude_folder" data-confirm="Exclude every picture with a copy in this folder (and below) from filing?">Exclude folder</button>
+</form>{% endif %}
+{% else %}<p>No filing plan yet.</p>{% endif %}
+<h2>Build a new filing plan</h2>
+<form method="post" action="/filing/build" class="box">{{ csrf_field() }}
+<label>Locations (none = all)<select name="locations" multiple size="8">{% for l in locations %}<option value="{{ l.name }}">{{ l.name }}</option>{% endfor %}</select></label>
+<label>Plan name<input name="name" maxlength="100"></label>
+<span class="muted">Finds photos/videos with no copy in the master (hashing files where needed; files are only read).
+Files selected on the Triage page or in a delete plan are left out.</span>
+<button type="submit">Build filing plan</button></form>
+<script src="/static/filing.js"></script>
+{% endblock %}

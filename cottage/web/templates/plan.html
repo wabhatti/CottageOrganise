@@ -1,11 +1,17 @@
 {% extends "base.html" %}{% from "_macros.html" import pager, csrf_field %}
 {% block title %}Plan {{ plan.id }} - CottageOrganizer{% endblock %}
 {% block body %}
-<h1>{{ 'Delete plan' if pkind == 'cull' else 'Plan' }} {{ plan.id }}</h1>
+<h1>{{ 'Delete plan' if pkind == 'cull' else ('Filing plan' if pkind == 'file' else 'Plan') }} {{ plan.id }}</h1>
+{% if pkind == 'file' %}<p class="muted">Photos/videos with no copy in the media master. Apply copies each one into its year folder of the master, checks the copy's hash, then moves the original (and identical copies elsewhere) to _CO_Quarantine. Review years, dates and exclusions on the <a href="/filing?plan={{ plan.id }}">Filing page</a>.</p>{% endif %}
 {% if pkind == 'cull' %}<p class="muted">Files you selected on the <a href="/triage">Triage</a> page (plus identical copies). Apply moves them to _CO_Quarantine; they are deleted only by Empty quarantine after the waiting period.</p>{% endif %}
 <div class="muted">Status: {{ plan.status }} &middot; created {{ plan.created }} &middot; <a href="/plans/{{ plan.id }}/folders">folders &amp; overlap</a> &middot; <a href="/quarantine/{{ plan.id }}">quarantine</a></div>
 <div class="cards">
-{% if pkind == 'cull' %}
+{% if pkind == 'file' %}
+<div class="card"><b>{{ "{:,}".format(totals.file_n) }}</b>files to file ({{ "%.2f"|format(totals.file_bytes/1e9) }} GB)</div>
+<div class="card"><b>{{ "{:,}".format(totals.dof_n) }}</b>identical copies to quarantine ({{ "%.2f"|format(totals.dof_bytes/1e9) }} GB)</div>
+<div class="card"><b>{{ "{:,}".format(totals.needs_n) }}</b>files needing a date (not filed yet)</div>
+<div class="card"><b>{{ "{:,}".format(totals.excl_n) }}</b>excluded</div>
+{% elif pkind == 'cull' %}
 <div class="card"><b>{{ "{:,}".format(totals.dup_files) }}</b>files to delete (via quarantine)</div>
 <div class="card"><b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>to reclaim</div>
 {% else %}
@@ -14,9 +20,11 @@
 <div class="card"><b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>reclaimable on targets</div>
 {% if totals.master_dup %}<div class="card"><b>{{ "{:,}".format(totals.master_dup) }}</b>duplicates inside the media master (report only)</div>{% endif %}
 {% endif %}
+{% if pkind != 'file' %}
 <div class="card"><b>{{ "{:,}".format(totals.ref_dup) }}</b>reference dups (report only)</div>
 <div class="card"><b>{{ "{:,}".format(totals.prot_dup) }}</b>protected dups (report only)</div>
 <div class="card"><b>{{ "{:,}".format(totals.bundle_n) }}</b>left in app/help folders ({{ "%.2f"|format(totals.bundle_bytes/1e9) }} GB)</div>
+{% endif %}
 {% if totals.skipped_n %}<div class="card"><b>{{ "{:,}".format(totals.skipped_n) }}</b>skipped by adjustments ({{ "%.2f"|format(totals.skipped_bytes/1e9) }} GB)</div>{% endif %}
 </div>
 {% set remaining = totals.dup_files - (acts.get('moved', 0) if plan.status == 'partial' else 0) %}
@@ -28,8 +36,10 @@
 <dialog id="dlg-apply"><form method="post" action="/plans/{{ plan.id }}/apply">{{ csrf_field() }}
 <h3>Apply plan {{ plan.id }}?</h3>
 <p><b>{{ "{:,}".format(remaining) }}</b> files, <b>{{ "%.2f"|format(totals.dup_bytes/1e9) }} GB</b>{% if plan.status == 'partial' %} (plan total; {{ "{:,}".format(acts.get('moved', 0)) }} already moved){% endif %}.</p>
-<p>Files are moved to _CO_Quarantine on the same drive, nothing is deleted.</p>
-<p class="muted">Each file is re-hashed just before it moves; changed files are skipped. You can restore later.</p>
+{% if pkind == 'file' %}<p><b>{{ "{:,}".format(totals.file_n) }}</b> files are <b>copied into the master</b> (new files only; nothing there is overwritten), each copy is hash-checked, then the originals and <b>{{ "{:,}".format(totals.dof_n) }}</b> identical copies are moved to _CO_Quarantine. Nothing is deleted.</p>
+<p class="muted">Restore puts originals back and removes the copies this plan made (only if unchanged).</p>
+{% else %}<p>Files are moved to _CO_Quarantine on the same drive, nothing is deleted.</p>
+<p class="muted">Each file is re-hashed just before it moves; changed files are skipped. You can restore later.</p>{% endif %}
 <button type="submit" class="danger">Apply</button> <button type="button" class="dlg-close">Cancel</button></form></dialog>
 {% elif plan.status in ('applied', 'partial') %}<span class="muted">This plan was applied: restore or empty it on the <a href="/quarantine/{{ plan.id }}">quarantine page</a>.</span>
 {% else %}<span class="muted">Plan status {{ plan.status }}: no actions available.</span>{% endif %}
@@ -75,6 +85,10 @@
 {% elif i.role=='bundle_skip' %}<span class="badge grey">left in place</span>
 {% elif i.role=='skipped' %}<span class="badge grey">skipped (adjusted)</span>
 {% elif i.role=='cull' %}{% if q %}<span class="badge dup">quarantined</span>{% else %}<span class="badge dup">to delete</span>{% endif %}
+{% elif i.role=='file' %}{% if q %}<span class="badge keep">filed</span>{% else %}<span class="badge blue">to file</span>{% endif %}
+{% elif i.role=='dup_of_filed' %}{% if q %}<span class="badge dup">quarantined</span>{% else %}<span class="badge dup">identical copy: to quarantine</span>{% endif %}
+{% elif i.role=='needs_date' %}<span class="badge target">needs a date</span>
+{% elif i.role=='excluded' %}<span class="badge grey">excluded</span>
 {% elif i.role=='master_dup' %}<span class="badge blue">master duplicate (report only)</span>
 {% else %}<span class="badge blue">report only</span>{% endif %}
 <span class="loc">{{ i.location }}</span>

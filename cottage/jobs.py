@@ -21,7 +21,7 @@ from .config import Config
 from .db import connect
 
 KINDS = ("scan", "hash", "media", "plan", "report", "dry_run", "apply", "undo", "restore", "purge", "adjust",
-         "triage", "cull_plan")
+         "triage", "cull_plan", "file_plan", "file_adjust")
 ACTIVE = ("queued", "running")
 LOG_CHUNK = 65536
 
@@ -172,11 +172,24 @@ def _h_cull_plan(cfg, con, a, cancel):
     return f"plan {pid} created (cull)"
 
 
+def _h_file_plan(cfg, con, a, cancel):
+    from .filing import make_file_plan
+    pid = make_file_plan(cfg, con, _locs(cfg, a), a.get("name") or None, cancel=cancel)
+    return f"plan {pid} created (filing)" if pid else "cancelled: no filing plan created"
+
+
+def _h_file_adjust(cfg, con, a, cancel):
+    from .filing import adjust_plan
+    return adjust_plan(cfg, con, a["plan_id"], a.get("op") or "", file_ids=a.get("file_ids"), year=a.get("year"),
+                       location=a.get("location"), folder=a.get("folder"))
+
+
 HANDLERS = {"scan": _h_scan, "hash": _h_hash, "media": _h_media, "plan": _h_plan, "report": _h_report,
             "dry_run": _h_dry_run, "apply": _h_apply, "undo": _h_undo, "restore": _h_restore,
-            "purge": _h_purge, "adjust": _h_adjust, "triage": _h_triage, "cull_plan": _h_cull_plan}
+            "purge": _h_purge, "adjust": _h_adjust, "triage": _h_triage, "cull_plan": _h_cull_plan,
+            "file_plan": _h_file_plan, "file_adjust": _h_file_adjust}
 
-NEEDS_PLAN = {"report", "dry_run", "apply", "undo", "restore", "purge", "adjust"}
+NEEDS_PLAN = {"report", "dry_run", "apply", "undo", "restore", "purge", "adjust", "file_adjust"}
 # plan ids are made by plan.make_plan (YYYYMMDD-HHMMSS[-n]); they also name folders under data/plans
 PLAN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -226,6 +239,17 @@ def validate_args(cfg: Config, kind: str, args: dict) -> dict:
         a.pop("limit", None)
     if kind == "triage" and a.get("kinds") and not set(a["kinds"]) <= {"image", "video"}:
         raise PlanError("triage kinds must be image and/or video")
+    if a.get("year") not in (None, ""):
+        try:
+            a["year"] = int(a["year"])
+        except (TypeError, ValueError):
+            raise PlanError("year must be a number") from None
+    else:
+        a.pop("year", None)
+    if kind == "file_adjust":
+        from .filing import ADJUST_OPS
+        if a.get("op") not in ADJUST_OPS:
+            raise PlanError("unknown filing adjustment")
     if kind == "cull_plan" and not a.get("file_ids"):
         raise PlanError("cull_plan needs file_ids (nothing selected)")
     if "action_ids" in a:

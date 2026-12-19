@@ -75,11 +75,27 @@ CREATE INDEX IF NOT EXISTS ix_triage_source ON triage(source, score);
 -- the owner's draft selection on the Triage page, and files the owner marked 'not junk'
 CREATE TABLE IF NOT EXISTS triage_selection (file_id INTEGER PRIMARY KEY, added REAL);
 CREATE TABLE IF NOT EXISTS triage_keep (file_id INTEGER PRIMARY KEY, at REAL);
+
+-- Phase M3 filing plans (plan_kind 'file'; additive only). One row per content group's representative (the
+-- file that is copied into <master>/<year>/): proposed year (auto_year from a reliable capture date, year =
+-- effective year incl. the owner's choice; NULL = needs a date), destination relpath (inside the master
+-- location), copies = files in the group (the others are quarantined as role dup_of_filed).
+CREATE TABLE IF NOT EXISTS file_plan_items (
+  plan_id TEXT NOT NULL, file_id INTEGER NOT NULL, group_hash TEXT NOT NULL, capture_dt TEXT, date_source TEXT,
+  auto_year INTEGER, year INTEGER, year_set INTEGER NOT NULL DEFAULT 0, excluded INTEGER NOT NULL DEFAULT 0,
+  dest_relpath TEXT, copies INTEGER, size INTEGER, PRIMARY KEY(plan_id, file_id));
+CREATE INDEX IF NOT EXISTS ix_file_plan_items_year ON file_plan_items(plan_id, year);
+-- the copy a filing plan made in the master (status copying | copied | failed | removed | kept)
+CREATE TABLE IF NOT EXISTS file_copies (
+  plan_id TEXT NOT NULL, file_id INTEGER NOT NULL, group_hash TEXT NOT NULL, tmp_path TEXT, master_path TEXT,
+  master_relpath TEXT, master_file_id INTEGER, size INTEGER, mtime_ns INTEGER, full_hash TEXT,
+  status TEXT NOT NULL, message TEXT, at REAL, PRIMARY KEY(plan_id, file_id));
+CREATE INDEX IF NOT EXISTS ix_file_copies_group ON file_copies(plan_id, group_hash);
 """
 
 
 def plan_kind(con: sqlite3.Connection, plan_id: str) -> str:
-    """'dedup' (default) or 'cull' (or 'file'). Works on catalogues created before Phase M."""
+    """'dedup' (default), 'cull' or 'file'. Works on catalogues created before Phase M."""
     try:
         r = con.execute("SELECT kind FROM plan_kind WHERE plan_id=?", (plan_id,)).fetchone()
     except sqlite3.OperationalError:  # read-only connection on a catalogue without the table
