@@ -452,3 +452,95 @@ def test_filing_web_flow_and_security(fsite):
     assert d["status"] == "done", text
     assert not (roots["f"] / "Organised" / "Pics" / "2013" / "d.jpg").exists()
     assert (roots["t1"] / "pics" / "d.jpg").exists()
+
+
+# ---------------------------------------------------------------------------------------------- review (M3 safety)
+@pytest.mark.parametrize("bad", ["..\\x.jpg", "CON.jpg", "nul", "a.jpg:evil", "trail.jpg.", "trail.jpg ",
+                                 ".co_tmp_x_1", "a?.jpg"])
+def test_unsafe_destination_name_is_never_created(fenv, bad):
+    tmp, roots, cfg, con, add = fenv
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    con.execute("UPDATE file_plan_items SET dest_relpath=? WHERE plan_id=?", (f"Organised\\Pics\\2016\\{bad}", pid))
+    con.commit()
+    apply_plan(cfg, con, pid)
+    assert pa.read_bytes() == b"A" * 100
+    assert not (roots["f"] / "Organised" / "Pics" / "2016").exists()
+    assert con.execute("SELECT status FROM actions WHERE plan_id=?", (pid,)).fetchone()[0] == "skipped"
+
+
+def test_year_out_of_range_in_destination_is_refused(fenv):
+    tmp, roots, cfg, con, add = fenv
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    con.execute("UPDATE file_plan_items SET year=1800, dest_relpath='Organised\\Pics\\1800\\a.jpg' WHERE plan_id=?",
+                (pid,))
+    con.commit()
+    apply_plan(cfg, con, pid)
+    assert pa.exists() and not (roots["f"] / "Organised" / "Pics" / "1800").exists()
+    assert filing.safe_name("IMG_0001 (2).JPG") and not filing.safe_name("COM1.txt")
+
+
+def test_source_rewritten_in_place_during_copy_is_not_quarantined(fenv, monkeypatch):
+    """Same-size write that keeps the mtime (racy stat): the original is re-hashed before it is quarantined."""
+    tmp, roots, cfg, con, add = fenv
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    real = filing._copy_data
+
+    def copy_then_rewrite(src, tmp_):
+        h = real(src, tmp_)
+        st = os.stat(pa)
+        pa.write_bytes(b"Q" * 100)
+        os.utime(pa, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return h
+
+    monkeypatch.setattr(filing, "_copy_data", copy_then_rewrite)
+    apply_plan(cfg, con, pid)
+    assert pa.read_bytes() == b"Q" * 100                                   # not moved to quarantine
+    assert (roots["f"] / "Organised" / "Pics" / "2016" / "a.jpg").read_bytes() == b"A" * 100
+    assert con.execute("SELECT COUNT(*) FROM actions WHERE plan_id=? AND status='moved'", (pid,)).fetchone()[0] == 0
+
+
+def test_purge_refuses_quarantined_file_changed_in_quarantine(fenv):
+    tmp, roots, cfg, con, add = fenv
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    apply_plan(cfg, con, pid)
+    q = tmp / "vol" / "_CO_Quarantine" / pid / "T1" / "p" / "a.jpg"
+    q.write_bytes(b"N" * 100)
+    os.utime(q, ns=(1, 10**18))
+    r = purge_quarantine(cfg, con, pid, confirm=pid, min_age_days=0)
+    assert r["purged"] == 0 and q.read_bytes() == b"N" * 100
+
+
+def test_undo_keeps_master_copy_when_restored_original_differs(fenv):
+    tmp, roots, cfg, con, add = fenv
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    apply_plan(cfg, con, pid)
+    q = tmp / "vol" / "_CO_Quarantine" / pid / "T1" / "p" / "a.jpg"
+    q.write_bytes(b"X" * 100)                                             # damaged while in quarantine
+    undo_plan(cfg, con, pid)
+    assert pa.read_bytes() == b"X" * 100
+    assert (roots["f"] / "Organised" / "Pics" / "2016" / "a.jpg").read_bytes() == b"A" * 100   # only good copy kept
+    msg = con.execute("SELECT message FROM file_copies WHERE plan_id=?", (pid,)).fetchone()[0]
+    assert "differs" in msg
+
+
+def test_name_of_quarantined_master_file_is_not_reused(fenv):
+    tmp, roots, cfg, con, add = fenv
+    m, pm = add("F", "Organised\\Pics\\2016\\a.jpg", b"OLD" * 30, date="2016-01-01 00:00:00")
+    cid = make_cull_plan(cfg, con, [m], None)
+    apply_plan(cfg, con, cid)
+    assert not pm.exists()
+    a, pa = add("T1", "p\\a.jpg", b"A" * 100, date="2016-01-01 00:00:00")
+    pid = make_file_plan(cfg, con)
+    assert _fpi(con, pid)[a]["dest_relpath"].endswith("2016\\a (2).jpg")
+    con.execute("UPDATE file_plan_items SET dest_relpath='Organised\\Pics\\2016\\a.jpg' WHERE plan_id=?", (pid,))
+    con.commit()                                                          # apply re-checks too
+    apply_plan(cfg, con, pid)
+    d = roots["f"] / "Organised" / "Pics" / "2016"
+    assert (d / "a (2).jpg").read_bytes() == b"A" * 100 and not (d / "a.jpg").exists()
+    undo_plan(cfg, con, cid)                                              # the culled master file can come back
+    assert pm.read_bytes() == b"OLD" * 30

@@ -344,12 +344,24 @@ def _taken_names(cfg: Config, con: sqlite3.Connection, years: set[int]) -> dict[
         if len(rest) == 2 and rest[0].isdigit() and int(rest[0]) in out:
             out[int(rest[0])].add(rest[1].lower())
     mroot = cfg.media_master_root()
+    for p in _quarantined_master_paths(cfg, con):
+        rest = p[len(mroot.lower().rstrip("\\")) + 1:].split("\\")
+        if len(rest) == 2 and rest[0].isdigit() and int(rest[0]) in out:
+            out[int(rest[0])].add(rest[1])
     for y in years:
         try:
             out[y].update(n.lower() for n in os.listdir(long_path(f"{mroot}\\{y}")))
         except OSError:
             pass
     return out
+
+
+def _quarantined_master_paths(cfg: Config, con: sqlite3.Connection) -> set[str]:
+    """Lower-case full paths of master files that some plan moved to quarantine and that can still be restored:
+    a new file must not take such a name (the restore would be blocked, and the catalogue row reused)."""
+    pre = cfg.media_master_root().lower().rstrip("\\") + "\\"
+    return {r[0].lower() for r in con.execute(
+        "SELECT src FROM actions WHERE status='moved' AND lower(substr(src,1,?))=?", (len(pre), pre))}
 
 
 def numbered(name: str, n: int) -> str:
@@ -569,12 +581,28 @@ def _master_copy_of(cfg: Config, con: sqlite3.Connection, h: str) -> str | None:
     return None
 
 
+_RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {f"{d}{i}" for d in ("com", "lpt") for i in range(10)}
+_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_name(name: str) -> bool:
+    """A plain Windows file name that cannot address anything but a new file in the destination folder: no
+    separators, ':' (alternate data streams), wildcards or control characters, no trailing dot/space (which
+    Win32 strips, so the name would differ from the one checked), not '.'/'..', not a reserved device name."""
+    if not name or name in (".", "..") or name[-1] in ". " or _BAD_CHARS.search(name):
+        return False
+    return name.split(".", 1)[0].rstrip(" ").lower() not in _RESERVED and not name.startswith(TMP_PREFIX)
+
+
 def _dest_dir_ok(cfg: Config, dest_relpath: str, year) -> bool:
     _mloc, mpref, _ = _master(cfg)
     parts = dest_relpath.split("\\")
-    return (year is not None and len(parts) >= 3 and "\\".join(parts[:-2]).lower() == mpref
-            and parts[-2] == str(int(year)) and parts[-1] not in ("", ".", "..") and "/" not in dest_relpath
-            and not parts[-1].startswith(TMP_PREFIX))
+    try:
+        y = int(year)
+    except (TypeError, ValueError):
+        return False
+    return (MIN_YEAR <= y <= _max_year() and len(parts) >= 3 and "\\".join(parts[:-2]).lower() == mpref
+            and parts[-2] == str(y) and "/" not in dest_relpath and safe_name(parts[-1]))
 
 
 class _Ctx:
@@ -584,6 +612,7 @@ class _Ctx:
         self.loc = cfg.locations[self.mloc]
         self.reserved: set[str] = set()       # dry run: master paths claimed by earlier items of this run
         self.would: dict[str, str] = {}       # dry run: group -> master path it would be filed as
+        self.reserved |= _quarantined_master_paths(cfg, con)  # restorable master files keep their names
 
 
 def _copy_row(con: sqlite3.Connection, plan_id: str, file_id: int):
@@ -672,6 +701,8 @@ def _file_one(c: _Ctx, it) -> tuple[str, str, str | None]:
     if ap._in_quarantine_tree(src):
         return "skipped", "source is inside a quarantine folder", None
     dest_rel = it["dest_relpath"]
+    if dest_rel and not safe_name(dest_rel.rsplit("\\", 1)[-1]):
+        return "skipped", "file name is not safe to create in the master (rename it, then rescan)", None
     if not dest_rel or not _dest_dir_ok(cfg, dest_rel, it["year"]):
         return "skipped", "no valid destination in the master (set a year)", None
     g = it["group_hash"]
@@ -811,7 +842,10 @@ def _quarantine_filed(c: _Ctx, it, src: str, qdst: str, row, resumed: bool):
         return "skipped", f"source missing (the master copy {final} was kept)", h
     if sst.st_size != it["size"] or sst.st_mtime_ns != it["mtime_ns"]:
         return "skipped", f"source changed after it was copied; the master copy was kept: {final}", h
-    if resumed and ap._full_hash(src) != h:
+    # re-hash when resuming, or when the source's mtime is recent ("racy": a same-size write inside one timestamp
+    # tick would leave size+mtime unchanged), so the original moved to quarantine is exactly the master copy
+    racy = sst.st_mtime_ns >= time.time_ns() - ap.RACY_NS
+    if (resumed or racy) and ap._full_hash(src) != h:
         return "skipped", f"source hash differs from its master copy; both kept: {final}", h
     mst = ap._stat(final)
     if mst is not None and ap._same_file(mst, sst):
@@ -1016,6 +1050,10 @@ def after_restore(cfg: Config, con: sqlite3.Connection, plan_id: str, a) -> str:
         return keep("the restored original is not in place")
     if ap._same_file(src_st, st):
         return keep("same file as the original")
+    if ap._full_hash(a["src"]) != row["full_hash"]:  # the master copy may be the only intact copy
+        return keep("the restored original differs from it")
+    if ap._sig(ap._lstat(p)) != ap._sig(st):
+        return keep("changed while checking")
     os.remove(long_path(p))
     con.execute("UPDATE file_copies SET status='removed', message='removed by restore', at=? WHERE plan_id=? "
                 "AND file_id=?", (time.time(), plan_id, a["file_id"]))
@@ -1057,6 +1095,8 @@ def purge_file_one(cfg: Config, con: sqlite3.Connection, a, plan_id: str) -> tup
         return "moved", "not purged: quarantined path is not a regular file"
     if dst_st.st_size != a["size"]:
         return "moved", "not purged: quarantined file size differs"
+    if dst_st.st_mtime_ns != a["f_mtime"] and ap._full_hash(dst) != a["full_hash"]:
+        return "moved", "not purged: quarantined file changed (hash differs from its master copy)"
     mst = ap._stat(row["master_path"])
     if mst is None or ap._same_file(mst, dst_st):
         return "moved", "not purged: quarantined file is the master copy itself"
